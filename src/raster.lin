@@ -52,18 +52,25 @@ fun InsertIntersection(xs: List[F64], dirs: List[I64], x: F64, dir: I64) {
 /// winding intervals are derived, and each pixel tests four subpixel x centers
 /// `x + (i + 0.5) / 4`. Coverage is `round(hits * 255 / 16)`.
 fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I64, width: I64, height: I64) -> List[U8] {
-	let coverage: List[U8] = []
 	let total = width * height
+	let coverage: List[U8] = List[U8].WithCapacity(total)
 	var t: I64 = 0
 	for t < total {
 		coverage.Push(0 as U8)
 		t += 1
 	}
-	let xs: List[F64] = []
-	let dirs: List[I64] = []
-	let intervalStarts: List[F64] = []
-	let intervalEnds: List[F64] = []
-	let rowHits: List[I64] = []
+	var edgeCount: I64 = 0
+	for contour in contours {
+		if contour.Len() >= 2 {
+			edgeCount += contour.Len()
+		}
+	}
+	let intervalCap = edgeCount / 2 + 1
+	let xs: List[F64] = List[F64].WithCapacity(edgeCount)
+	let dirs: List[I64] = List[I64].WithCapacity(edgeCount)
+	let intervalStarts: List[F64] = List[F64].WithCapacity(intervalCap)
+	let intervalEnds: List[F64] = List[F64].WithCapacity(intervalCap)
+	let rowHits: List[I64] = List[I64].WithCapacity(width)
 	var cInit: I64 = 0
 	for cInit < width {
 		rowHits.Push(0)

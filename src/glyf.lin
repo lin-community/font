@@ -145,7 +145,7 @@ fun ParseSimpleGlyph(data: List[U8], start: I64, length: I64, numContours: I64, 
 	if start + 10 + numContours * 2 + 2 > end {
 		return .Err(FontError.New(.BadGlyf, "font: simple glyph header truncated"))
 	}
-	let endPts: List[I64] = []
+	let endPts: List[I64] = List[I64].WithCapacity(numContours)
 	var prevEnd: I64 = -1
 	var c: I64 = 0
 	for c < numContours {
@@ -168,7 +168,7 @@ fun ParseSimpleGlyph(data: List[U8], start: I64, length: I64, numContours: I64, 
 	}
 	var pos = instrOff + 2 + instrLen
 
-	let flags: List[I64] = []
+	let flags: List[I64] = List[I64].WithCapacity(pointCount)
 	for flags.Len() < pointCount {
 		if pos >= end {
 			return .Err(FontError.New(.BadGlyf, "font: glyph flags truncated"))
@@ -193,7 +193,7 @@ fun ParseSimpleGlyph(data: List[U8], start: I64, length: I64, numContours: I64, 
 		}
 	}
 
-	let xs: List[I64] = []
+	let xs: List[I64] = List[I64].WithCapacity(pointCount)
 	var curX: I64 = 0
 	var i: I64 = 0
 	for i < pointCount {
@@ -221,7 +221,7 @@ fun ParseSimpleGlyph(data: List[U8], start: I64, length: I64, numContours: I64, 
 		i += 1
 	}
 
-	let ys: List[I64] = []
+	let ys: List[I64] = List[I64].WithCapacity(pointCount)
 	var curY: I64 = 0
 	i = 0
 	for i < pointCount {
@@ -249,12 +249,12 @@ fun ParseSimpleGlyph(data: List[U8], start: I64, length: I64, numContours: I64, 
 		i += 1
 	}
 
-	let contours: List[List[GlyfPoint]] = []
+	let contours: List[List[GlyfPoint]] = List[List[GlyfPoint]].WithCapacity(numContours)
 	var ptStart: I64 = 0
 	c = 0
 	for c < numContours {
 		let ptEnd = endPts[c]
-		let contour: List[GlyfPoint] = []
+		let contour: List[GlyfPoint] = List[GlyfPoint].WithCapacity(ptEnd - ptStart + 1)
 		var j = ptStart
 		for j <= ptEnd {
 			contour.Push(GlyfPoint{ x: xs[j] as F64; y: ys[j] as F64; onCurve: flags[j] & ON_CURVE != 0 })
@@ -278,7 +278,7 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 	let data = src.data
 	let end = start + length
 	stack.Push(glyphId)
-	let outContours: List[List[GlyfPoint]] = []
+	let outContours: List[List[GlyfPoint]] = List[List[GlyfPoint]].WithCapacity(4)
 	var pos = start + 10
 	var more = true
 	for more {
@@ -344,9 +344,9 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 			return .Err(FontError.New(.BadComposite, "font: composite component glyph id out of range"))
 		}
 		let child = try ResolveGlyph(src, compGid, depth + 1, stack, budget)
-		let transformed: List[List[GlyfPoint]] = []
+		let transformed: List[List[GlyfPoint]] = List[List[GlyfPoint]].WithCapacity(child.contours.Len())
 		for contour in child.contours {
-			let newContour: List[GlyfPoint] = []
+			let newContour: List[GlyfPoint] = List[GlyfPoint].WithCapacity(contour.Len())
 			for pt in contour {
 				newContour.Push(GlyfPoint{ x: a * pt.x + c * pt.y; y: b * pt.x + d * pt.y; onCurve: pt.onCurve })
 			}
@@ -388,8 +388,9 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 			dx = parentX - childX
 			dy = parentY - childY
 		}
+		outContours.Reserve(transformed.Len())
 		for contour in transformed {
-			let translated: List[GlyfPoint] = []
+			let translated: List[GlyfPoint] = List[GlyfPoint].WithCapacity(contour.Len())
 			for pt in contour {
 				translated.Push(GlyfPoint{ x: pt.x + dx; y: pt.y + dy; onCurve: pt.onCurve })
 			}
@@ -453,7 +454,7 @@ fun ParseRawGlyph(src: GlyfSource, glyphId: I64) -> RawGlyph ! FontError {
 	if glyphId < 0 || glyphId >= src.numGlyphs {
 		return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
 	}
-	let stack: List[I64] = []
+	let stack: List[I64] = List[I64].WithCapacity(8)
 	let budget: List[I64] = [0, 0]
 	ResolveGlyph(src, glyphId, 0, stack, budget)
 }
@@ -481,10 +482,10 @@ fun FlattenQuadratic(out: List[struct(F64, F64)], x0: F64, y0: F64, cx: F64, cy:
 
 /// Flattens one TrueType contour (implied on-curve midpoints) into a closed polyline.
 fun FlattenContour(points: List[GlyfPoint], scale: F64, tol: F64) -> List[struct(F64, F64)] {
-	let out: List[struct(F64, F64)] = []
 	let n = points.Len()
-	if n == 0 { return out }
-	let scaled: List[GlyfPoint] = []
+	if n == 0 { return [] }
+	let out: List[struct(F64, F64)] = List[struct(F64, F64)].WithCapacity(n * 2 + 4)
+	let scaled: List[GlyfPoint] = List[GlyfPoint].WithCapacity(n)
 	var firstOn: I64 = -1
 	var i: I64 = 0
 	for i < n {
@@ -496,7 +497,7 @@ fun FlattenContour(points: List[GlyfPoint], scale: F64, tol: F64) -> List[struct
 		scaled.Push(sp)
 		i += 1
 	}
-	let seq: List[GlyfPoint] = []
+	let seq: List[GlyfPoint] = List[GlyfPoint].WithCapacity(if firstOn >= 0 { n } else { n + 1 })
 	if firstOn >= 0 {
 		seq.Push(scaled[firstOn])
 		var step: I64 = 1
@@ -568,7 +569,7 @@ fun FlattenContour(points: List[GlyfPoint], scale: F64, tol: F64) -> List[struct
 
 /// Flattens all contours with a uniform coordinate scale and curve tolerance.
 fun FlattenRawContours(contours: List[List[GlyfPoint]], scale: F64, tol: F64) -> List[List[struct(F64, F64)]] {
-	let result: List[List[struct(F64, F64)]] = []
+	let result: List[List[struct(F64, F64)]] = List[List[struct(F64, F64)]].WithCapacity(contours.Len())
 	for contour in contours {
 		let poly = FlattenContour(contour, scale, tol)
 		if poly.Len() > 0 {

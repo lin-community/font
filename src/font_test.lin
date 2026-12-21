@@ -833,6 +833,62 @@ fun TestRasterizeGoldenHash(t: ^testing.Test) {
 }
 
 @Test
+fun TestRasterizeMultiContourGolden(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let b14 = match font.RasterizeCodepoint('B' as U32, 14.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize B@14 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(b14.width, 8)
+	t.Equal(b14.height, 10)
+	t.Equal(b14.left, 1)
+	t.Equal(b14.top, 10)
+	t.Equal(b14.advancePx, 9)
+	t.Equal(b14.coverage.Len(), 8 * 10)
+	t.Equal(T_Fnv1a64Hex(b14.coverage), "663aecefe887f529")
+
+	let g29 = match font.RasterizeCodepoint('g' as U32, 29.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize g@29 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(g29.width, 15)
+	t.Equal(g29.height, 23)
+	t.Equal(g29.left, 1)
+	t.Equal(g29.top, 16)
+	t.Equal(g29.advancePx, 18)
+	t.Equal(g29.coverage.Len(), 15 * 23)
+	t.Equal(T_Fnv1a64Hex(g29.coverage), "8c6ac49a13ec6549")
+
+	let at13 = match font.RasterizeCodepoint('@' as U32, 13.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize @13 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(at13.width, 11)
+	t.Equal(at13.height, 12)
+	t.Equal(at13.left, 0)
+	t.Equal(at13.top, 10)
+	t.Equal(at13.advancePx, 12)
+	t.Equal(at13.coverage.Len(), 11 * 12)
+	t.Equal(T_Fnv1a64Hex(at13.coverage), "68183fb43add49a4")
+}
+
+@Test
 fun TestRasterizeEmptyGlyph(t: ^testing.Test) {
 	let data = T_LoadTestFont(t)
 	let font = match Font.Parse(data, FontOptions{}) {
