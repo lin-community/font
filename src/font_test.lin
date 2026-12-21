@@ -735,6 +735,63 @@ fun TestGlyphOutlineComposite(t: ^testing.Test) {
 }
 
 @Test
+fun TestCompositeDagBudget(t: ^testing.Test) {
+	// Fanout-2 composite DAG up to depth 8 (no cycles, depth <= MAX_COMPOSITE_DEPTH):
+	// glyph 7 visits 2 + 4 + 8 + 16 + 32 + 64 + 128 = 254 components (<= 256) and 512 points (<= 16384).
+	// glyph 8 would visit 510 components (> MAX_COMPOSITE_COMPONENTS = 256) and must be rejected.
+	let dagGlyphs: List[List[U8]] = []
+	dagGlyphs.Push(T_SimpleSquare(0, 0, 100, 100))
+	var level: I64 = 1
+	for level <= 8 {
+		dagGlyphs.Push(T_BuildCompositeGlyph([.(level - 1, 0, 0), .(level - 1, 10, 0)]))
+		level += 1
+	}
+	let dagFont = match Font.Parse(T_BuildSyntheticFont(dagGlyphs), FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("composite DAG Parse failed: " + e.ToString())
+			return
+		}
+	}
+	match dagFont.GlyphOutlineOf(7u32) {
+		.Ok(o) => t.Equal(o.contours.Len(), 128)
+		.Err(e) => t.Fail("depth-7 fanout-2 DAG within budget should succeed: " + e.ToString())
+	}
+	T_AssertOutlineErr(t, dagFont, 8u32, .BadComposite, "wide composite DAG exceeds component budget")
+	T_AssertRasterErr(t, dagFont, 8u32, 16.0, .BadComposite, "wide composite DAG raster exceeds component budget")
+
+	// Point-budget DAG: 200-point simple glyph referenced 10x by glyph 1 (2000 pts),
+	// referenced 9x by glyph 2 (99 component visits <= 256, depth 2 <= 8, 18000 points > 16384).
+	let polyPts: List[struct(I64, I64)] = []
+	var pi: I64 = 0
+	for pi < 200 {
+		polyPts.Push(.(pi * 2, pi % 2 * 50))
+		pi += 1
+	}
+	let refs10: List[struct(I64, I64, I64)] = []
+	var ri: I64 = 0
+	for ri < 10 {
+		refs10.Push(.(0, ri, 0))
+		ri += 1
+	}
+	let refs9: List[struct(I64, I64, I64)] = []
+	ri = 0
+	for ri < 9 {
+		refs9.Push(.(1, 0, ri))
+		ri += 1
+	}
+	let ptsFont = match Font.Parse(T_BuildSyntheticFont([T_BuildSimpleGlyph(polyPts), T_BuildCompositeGlyph(refs10), T_BuildCompositeGlyph(refs9)]), FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("point-budget DAG Parse failed: " + e.ToString())
+			return
+		}
+	}
+	T_AssertOutlineErr(t, ptsFont, 2u32, .BadComposite, "composite DAG exceeds point budget")
+	T_AssertRasterErr(t, ptsFont, 2u32, 16.0, .BadComposite, "composite DAG raster exceeds point budget")
+}
+
+@Test
 fun TestRasterizeGoldenHash(t: ^testing.Test) {
 	let data = T_LoadTestFont(t)
 	let font = match Font.Parse(data, FontOptions{}) {

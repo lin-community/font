@@ -63,13 +63,18 @@ fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I
 	let dirs: List[I64] = []
 	let intervalStarts: List[F64] = []
 	let intervalEnds: List[F64] = []
+	let rowHits: List[I64] = []
+	var cInit: I64 = 0
+	for cInit < width {
+		rowHits.Push(0)
+		cInit += 1
+	}
 
 	var row: I64 = 0
 	for row < height {
-		let rowHits: List[I64] = []
 		var c0: I64 = 0
 		for c0 < width {
-			rowHits.Push(0)
+			rowHits.Set(c0, 0)
 			c0 += 1
 		}
 		let baseY = (top - row - 1) as F64

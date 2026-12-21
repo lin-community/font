@@ -42,6 +42,8 @@ const COMP_HAVE_XY_SCALE: I64 = 0x0040
 const COMP_HAVE_TWO_BY_TWO: I64 = 0x0080
 
 const MAX_COMPOSITE_DEPTH: I64 = 8
+const MAX_COMPOSITE_COMPONENTS: I64 = 256
+const MAX_GLYPH_POINTS: I64 = 16384
 
 fun EmptyRawGlyph() -> RawGlyph {
 	RawGlyph{
@@ -272,7 +274,7 @@ fun ParseSimpleGlyph(data: List[U8], start: I64, length: I64, numContours: I64, 
 }
 
 /// Parses and resolves a composite glyph, applying component transforms recursively.
-fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, xMin: I64, yMin: I64, xMax: I64, yMax: I64, depth: I64, stack: List[I64]) -> RawGlyph ! FontError {
+fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, xMin: I64, yMin: I64, xMax: I64, yMax: I64, depth: I64, stack: List[I64], budget: List[I64]) -> RawGlyph ! FontError {
 	let data = src.data
 	let end = start + length
 	stack.Push(glyphId)
@@ -280,6 +282,11 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 	var pos = start + 10
 	var more = true
 	for more {
+		let nextComp = budget[0] + 1
+		if nextComp > MAX_COMPOSITE_COMPONENTS {
+			return .Err(FontError.New(.BadComposite, "font: composite component count exceeds 256"))
+		}
+		budget.Set(0, nextComp)
 		if pos + 4 > end {
 			return .Err(FontError.New(.BadComposite, "font: composite component header truncated"))
 		}
@@ -336,7 +343,7 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 		if compGid < 0 || compGid >= src.numGlyphs {
 			return .Err(FontError.New(.BadComposite, "font: composite component glyph id out of range"))
 		}
-		let child = try ResolveGlyph(src, compGid, depth + 1, stack)
+		let child = try ResolveGlyph(src, compGid, depth + 1, stack, budget)
 		let transformed: List[List[GlyfPoint]] = []
 		for contour in child.contours {
 			let newContour: List[GlyfPoint] = []
@@ -402,8 +409,8 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 	})
 }
 
-/// Resolves a glyph id to raw contours, recursing through composites with cycle/depth checks.
-fun ResolveGlyph(src: GlyfSource, glyphId: I64, depth: I64, stack: List[I64]) -> RawGlyph ! FontError {
+/// Resolves a glyph id to raw contours, recursing through composites with cycle/depth/budget checks.
+fun ResolveGlyph(src: GlyfSource, glyphId: I64, depth: I64, stack: List[I64], budget: List[I64]) -> RawGlyph ! FontError {
 	if glyphId < 0 || glyphId >= src.numGlyphs {
 		return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
 	}
@@ -423,12 +430,22 @@ fun ResolveGlyph(src: GlyfSource, glyphId: I64, depth: I64, stack: List[I64]) ->
 	let xMax = try ReadBeI16(src.data, start + 6)
 	let yMax = try ReadBeI16(src.data, start + 8)
 	if numContours >= 0 {
-		return ParseSimpleGlyph(src.data, start, length, numContours, xMin, yMin, xMax, yMax)
+		let simple = try ParseSimpleGlyph(src.data, start, length, numContours, xMin, yMin, xMax, yMax)
+		var pts: I64 = 0
+		for contour in simple.contours {
+			pts += contour.Len()
+		}
+		let nextPts = budget[1] + pts
+		if nextPts > MAX_GLYPH_POINTS {
+			return .Err(FontError.New(.BadComposite, "font: resolved glyph point count exceeds 16384"))
+		}
+		budget.Set(1, nextPts)
+		return .Ok(simple)
 	}
 	if depth >= MAX_COMPOSITE_DEPTH {
 		return .Err(FontError.New(.BadComposite, "font: composite nesting depth exceeds 8"))
 	}
-	return ParseCompositeGlyph(src, glyphId, start, length, xMin, yMin, xMax, yMax, depth, stack)
+	return ParseCompositeGlyph(src, glyphId, start, length, xMin, yMin, xMax, yMax, depth, stack, budget)
 }
 
 /// Entry point: parse one glyph id (simple or composite) into raw contours.
@@ -437,7 +454,8 @@ fun ParseRawGlyph(src: GlyfSource, glyphId: I64) -> RawGlyph ! FontError {
 		return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
 	}
 	let stack: List[I64] = []
-	ResolveGlyph(src, glyphId, 0, stack)
+	let budget: List[I64] = [0, 0]
+	ResolveGlyph(src, glyphId, 0, stack, budget)
 }
 
 // --- Quadratic curve flattening ---
