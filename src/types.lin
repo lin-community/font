@@ -1,0 +1,101 @@
+//! Public types, error kinds, and configuration structures for the `font` package.
+//!
+//! All coordinates in `GlyphOutline` are in font design units (see `Font.UnitsPerEm()`).
+//! Rasterized bitmaps use pixel coordinates with the y axis pointing down (see `GlyphBitmap`).
+
+/// Classification of failures returned by font parsing, outline extraction, and rasterization.
+pub enum FontErrorKind {
+	/// The sfnt version is neither `0x00010000` nor `'true'` (TrueType).
+	BadMagic
+	/// A required table is missing or uses an unsupported format/version.
+	UnsupportedTable
+	/// The input ended before a required integer, table, or glyph record.
+	Truncated
+	/// The `cmap` table is malformed or contains no supported subtable.
+	BadCmap
+	/// A `glyf`/`loca` table or simple glyph record is malformed.
+	BadGlyf
+	/// A composite glyph is malformed, too deeply nested, or cyclic.
+	BadComposite
+	/// The requested glyph id is outside `[0, numGlyphs)`.
+	GlyphNotFound
+	/// The requested raster bitmap would exceed `FontOptions.maxGlyphBitmapPx`.
+	TooLarge
+	/// Invalid `FontOptions`, pixel size, or other caller configuration.
+	InvalidConfig
+}
+
+/// Structured error returned by all fallible `font` operations.
+pub struct FontError {
+	pub kind: FontErrorKind
+	pub message: String
+}
+
+def FontError {
+	/// Creates a new `FontError` with `kind` and a human-readable `message`.
+	pub fun New(kind: FontErrorKind, message: String) -> FontError {
+		FontError{ kind: kind; message: message }
+	}
+
+	/// Returns the diagnostic message (or the kind name when the message is empty).
+	pub fun ToString(self) -> String {
+		if self.message.Len() > 0 { return self.message }
+		match self.kind {
+			.BadMagic => "BadMagic"
+			.UnsupportedTable => "UnsupportedTable"
+			.Truncated => "Truncated"
+			.BadCmap => "BadCmap"
+			.BadGlyf => "BadGlyf"
+			.BadComposite => "BadComposite"
+			.GlyphNotFound => "GlyphNotFound"
+			.TooLarge => "TooLarge"
+			.InvalidConfig => "InvalidConfig"
+		}
+	}
+}
+
+/// Options passed to `Font.Parse` and used as bitmap-size upper bounds during rasterization.
+pub struct FontOptions {
+	/// Optional expected `unitsPerEm`; `0` disables the check, otherwise it must equal `head.unitsPerEm`.
+	pub unitsPerEmHint: I64 = 0
+	/// Maximum allowed bitmap width or height in pixels (validated to `1..=4096`).
+	pub maxGlyphBitmapPx: I64 = 512
+}
+
+/// Horizontal metrics of one glyph in font units.
+pub struct GlyphMetrics {
+	/// Advance width in font units.
+	pub advanceWidth: I64
+	/// Left side bearing in font units.
+	pub leftSideBearing: I64
+}
+
+/// Outline of one glyph as flattened contours in font units.
+///
+/// Each contour is a closed polygon (the closing edge from the last point to the first is
+/// implicit; the first point is not repeated). Quadratic `glyf` segments are adaptively
+/// flattened with tolerance 0.25 font units. Bounding-box values come from the glyph header.
+pub struct GlyphOutline {
+	pub contours: List[List[struct(F64, F64)]]
+	pub xMin: I64
+	pub yMin: I64
+	pub xMax: I64
+	pub yMax: I64
+}
+
+/// Anti-aliased single-channel glyph bitmap.
+///
+/// `coverage` is row-major (`width * height` bytes, top row first), values `0..=255`.
+/// `left` is the pixel x coordinate of the left bitmap edge relative to the baseline origin
+/// (`+x` right). `top` is the distance in pixels from the baseline up to the top bitmap edge
+/// (`+y` up); bitmap row 0 corresponds to font pixel band `[top - 1, top]`, and the baseline is
+/// at bitmap row index `top`. The advance is rounded to the nearest pixel (`Round` half away
+/// from zero).
+pub struct GlyphBitmap {
+	pub width: I64
+	pub height: I64
+	pub left: I64
+	pub top: I64
+	pub advancePx: I64
+	pub coverage: List[U8]
+}

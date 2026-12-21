@@ -1,0 +1,951 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+// --- Shared test helpers ---
+
+fun T_LoadBytes(path: String) -> List[U8] {
+	let text = match fs.ReadText(path) {
+		.Ok(v) => v
+		.Err(_) => ""
+	}
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < text.Len() {
+		out.Push(text.ByteAt(i))
+		i += 1
+	}
+	out
+}
+
+fun T_LoadTestFont(t: ^testing.Test) -> List[U8] {
+	let bytes = T_LoadBytes("testdata/NotoSans-Regular.ttf")
+	t.Assert(bytes.Len() > 600000, "test font testdata/NotoSans-Regular.ttf missing or unreadable")
+	bytes
+}
+
+fun T_Fnv1a64Hex(data: List[U8]) -> String {
+	var h: U64 = 14695981039346656037u64
+	var i: I64 = 0
+	for i < data.Len() {
+		h = (h ^ data[i] as U64) * 1099511628211u64
+		i += 1
+	}
+	let hex = "0123456789abcdef"
+	let sb = StringBuilder.New()
+	var shift: I64 = 60
+	for shift >= 0 {
+		let nib = (h >> shift as U64 & 15 as U64) as I64
+		sb.AppendByte(hex.ByteAt(nib))
+		shift -= 4
+	}
+	sb.Build()
+}
+
+fun T_KindName(k: FontErrorKind) -> String {
+	match k {
+		.BadMagic => "BadMagic"
+		.UnsupportedTable => "UnsupportedTable"
+		.Truncated => "Truncated"
+		.BadCmap => "BadCmap"
+		.BadGlyf => "BadGlyf"
+		.BadComposite => "BadComposite"
+		.GlyphNotFound => "GlyphNotFound"
+		.TooLarge => "TooLarge"
+		.InvalidConfig => "InvalidConfig"
+	}
+}
+
+fun T_AssertKind(t: ^testing.Test, actual: FontErrorKind, expected: FontErrorKind, label: String) {
+	t.Equal(T_KindName(actual), T_KindName(expected), label)
+}
+
+fun T_AssertParseErr(t: ^testing.Test, data: List[U8], opts: FontOptions, expected: FontErrorKind, label: String) {
+	match Font.Parse(data, opts) {
+		.Ok(_) => t.Fail(label + ": expected Parse error " + T_KindName(expected))
+		.Err(e) => T_AssertKind(t, e.kind, expected, label)
+	}
+}
+
+fun T_AssertOutlineErr(t: ^testing.Test, font: Font, gid: U32, expected: FontErrorKind, label: String) {
+	match font.GlyphOutlineOf(gid) {
+		.Ok(_) => t.Fail(label + ": expected GlyphOutlineOf error " + T_KindName(expected))
+		.Err(e) => T_AssertKind(t, e.kind, expected, label)
+	}
+}
+
+fun T_AssertRasterErr(t: ^testing.Test, font: Font, gid: U32, emPx: F64, expected: FontErrorKind, label: String) {
+	match font.Rasterize(gid, emPx) {
+		.Ok(_) => t.Fail(label + ": expected Rasterize error " + T_KindName(expected))
+		.Err(e) => T_AssertKind(t, e.kind, expected, label)
+	}
+}
+
+// --- Synthetic minimal TrueType font builders (for malformed / composite edge cases) ---
+
+struct TableBlob {
+	tag: String
+	data: List[U8]
+}
+
+fun T_PushU16(dst: List[U8], v: I64) {
+	let u = v & 0xFFFF
+	dst.Push((u >> 8 & 255) as U8)
+	dst.Push((u & 255) as U8)
+}
+
+fun T_PushI16(dst: List[U8], v: I64) {
+	T_PushU16(dst, if v < 0 { v + 65536 } else { v })
+}
+
+fun T_PushU32(dst: List[U8], v: I64) {
+	dst.Push((v >> 24 & 255) as U8)
+	dst.Push((v >> 16 & 255) as U8)
+	dst.Push((v >> 8 & 255) as U8)
+	dst.Push((v & 255) as U8)
+}
+
+fun T_PushBytes(dst: List[U8], src: List[U8]) {
+	var i: I64 = 0
+	for i < src.Len() {
+		dst.Push(src[i])
+		i += 1
+	}
+}
+
+fun T_PushTag(dst: List[U8], tag: String) {
+	var i: I64 = 0
+	for i < 4 {
+		dst.Push(tag.ByteAt(i))
+		i += 1
+	}
+}
+
+fun T_ReadU16(data: List[U8], off: I64) -> I64 {
+	data[off] as I64 << 8 | data[off + 1] as I64
+}
+
+fun T_ReadU32(data: List[U8], off: I64) -> I64 {
+	data[off] as I64 << 24 | data[off + 1] as I64 << 16 | data[off + 2] as I64 << 8 | data[off + 3] as I64
+}
+
+fun T_WriteU32(data: List[U8], off: I64, v: I64) {
+	data[off] = (v >> 24 & 255) as U8
+	data[off + 1] = (v >> 16 & 255) as U8
+	data[off + 2] = (v >> 8 & 255) as U8
+	data[off + 3] = (v & 255) as U8
+}
+
+fun T_CloneBytes(src: List[U8]) -> List[U8] {
+	let out: List[U8] = []
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun T_BuildSimpleGlyph(points: List[struct(I64, I64)]) -> List[U8] {
+	let out: List[U8] = []
+	let n = points.Len()
+	var minX = points[0].0
+	var maxX = points[0].0
+	var minY = points[0].1
+	var maxY = points[0].1
+	var i: I64 = 1
+	for i < n {
+		let x = points[i].0
+		let y = points[i].1
+		if x < minX {
+			minX = x
+		}
+		if x > maxX {
+			maxX = x
+		}
+		if y < minY {
+			minY = y
+		}
+		if y > maxY {
+			maxY = y
+		}
+		i += 1
+	}
+	T_PushI16(out, 1)
+	T_PushI16(out, minX)
+	T_PushI16(out, minY)
+	T_PushI16(out, maxX)
+	T_PushI16(out, maxY)
+	T_PushU16(out, n - 1)
+	T_PushU16(out, 0)
+	i = 0
+	for i < n {
+		out.Push(1 as U8)
+		i += 1
+	}
+	var prev: I64 = 0
+	i = 0
+	for i < n {
+		let x = points[i].0
+		T_PushI16(out, x - prev)
+		prev = x
+		i += 1
+	}
+	prev = 0
+	i = 0
+	for i < n {
+		let y = points[i].1
+		T_PushI16(out, y - prev)
+		prev = y
+		i += 1
+	}
+	out
+}
+
+fun T_SimpleSquare(x0: I64, y0: I64, x1: I64, y1: I64) -> List[U8] {
+	T_BuildSimpleGlyph([.(x0, y0), .(x1, y0), .(x1, y1), .(x0, y1)])
+}
+
+fun T_BuildCompositeGlyph(comps: List[struct(I64, I64, I64)]) -> List[U8] {
+	let out: List[U8] = []
+	T_PushI16(out, -1)
+	T_PushI16(out, 0)
+	T_PushI16(out, 0)
+	T_PushI16(out, 1000)
+	T_PushI16(out, 1000)
+	var i: I64 = 0
+	for i < comps.Len() {
+		let c = comps[i]
+		var flags: I64 = 0x0001 | 0x0002
+		if i + 1 < comps.Len() {
+			flags = flags | 0x0020
+		}
+		T_PushU16(out, flags)
+		T_PushU16(out, c.0)
+		T_PushI16(out, c.1)
+		T_PushI16(out, c.2)
+		i += 1
+	}
+	out
+}
+
+fun T_BuildCompositeTransform(gid: I64, dx: I64, dy: I64, transformFlag: I64, a: I64, b: I64, c: I64, d: I64) -> List[U8] {
+	let out: List[U8] = []
+	T_PushI16(out, -1)
+	T_PushI16(out, 0)
+	T_PushI16(out, 0)
+	T_PushI16(out, 1000)
+	T_PushI16(out, 1000)
+	T_PushU16(out, 0x0001 | 0x0002 | transformFlag)
+	T_PushU16(out, gid)
+	T_PushI16(out, dx)
+	T_PushI16(out, dy)
+	if transformFlag == 0x0008 {
+		T_PushI16(out, a)
+	} else if transformFlag == 0x0040 {
+		T_PushI16(out, a)
+		T_PushI16(out, d)
+	} else if transformFlag == 0x0080 {
+		T_PushI16(out, a)
+		T_PushI16(out, b)
+		T_PushI16(out, c)
+		T_PushI16(out, d)
+	}
+	out
+}
+
+fun T_BuildSyntheticFont(glyphs: List[List[U8]]) -> List[U8] {
+	let numGlyphs = glyphs.Len()
+
+	let head: List[U8] = []
+	T_PushU32(head, 0x00010000)
+	T_PushU32(head, 0x00010000)
+	T_PushU32(head, 0)
+	T_PushU32(head, 0x5F0F3CF5)
+	T_PushU16(head, 0)
+	T_PushU16(head, 1000)
+	var z: I64 = 0
+	for z < 16 {
+		head.Push(0 as U8)
+		z += 1
+	}
+	T_PushI16(head, 0)
+	T_PushI16(head, 0)
+	T_PushI16(head, 1000)
+	T_PushI16(head, 1000)
+	T_PushU16(head, 0)
+	T_PushU16(head, 8)
+	T_PushI16(head, 2)
+	T_PushI16(head, 1)
+	T_PushI16(head, 0)
+
+	let hhea: List[U8] = []
+	T_PushU32(hhea, 0x00010000)
+	T_PushI16(hhea, 800)
+	T_PushI16(hhea, -200)
+	T_PushI16(hhea, 0)
+	T_PushU16(hhea, 600)
+	T_PushI16(hhea, 0)
+	T_PushI16(hhea, 0)
+	T_PushI16(hhea, 600)
+	T_PushI16(hhea, 1)
+	T_PushI16(hhea, 0)
+	T_PushI16(hhea, 0)
+	z = 0
+	for z < 4 {
+		T_PushI16(hhea, 0)
+		z += 1
+	}
+	T_PushI16(hhea, 0)
+	T_PushU16(hhea, numGlyphs)
+
+	let maxp: List[U8] = []
+	T_PushU32(maxp, 0x00010000)
+	T_PushU16(maxp, numGlyphs)
+	z = 0
+	for z < 26 {
+		maxp.Push(0 as U8)
+		z += 1
+	}
+
+	let hmtx: List[U8] = []
+	var i: I64 = 0
+	for i < numGlyphs {
+		T_PushU16(hmtx, 600)
+		T_PushI16(hmtx, 0)
+		i += 1
+	}
+
+	let loca: List[U8] = []
+	let glyf: List[U8] = []
+	var glyfOff: I64 = 0
+	i = 0
+	for i < numGlyphs {
+		T_PushU32(loca, glyfOff)
+		T_PushBytes(glyf, glyphs[i])
+		glyfOff += glyphs[i].Len()
+		i += 1
+	}
+	T_PushU32(loca, glyfOff)
+
+	let cmap: List[U8] = []
+	T_PushU16(cmap, 0)
+	T_PushU16(cmap, 1)
+	T_PushU16(cmap, 3)
+	T_PushU16(cmap, 1)
+	T_PushU32(cmap, 12)
+	T_PushU16(cmap, 4)
+	T_PushU16(cmap, 32)
+	T_PushU16(cmap, 0)
+	T_PushU16(cmap, 4)
+	T_PushU16(cmap, 4)
+	T_PushU16(cmap, 1)
+	T_PushU16(cmap, 0)
+	T_PushU16(cmap, 65)
+	T_PushU16(cmap, 0xFFFF)
+	T_PushU16(cmap, 0)
+	T_PushU16(cmap, 65)
+	T_PushU16(cmap, 0xFFFF)
+	T_PushI16(cmap, -64)
+	T_PushI16(cmap, 1)
+	T_PushU16(cmap, 0)
+	T_PushU16(cmap, 0)
+
+	let tables: List[TableBlob] = []
+	tables.Push(TableBlob{ tag: "cmap"; data: cmap })
+	tables.Push(TableBlob{ tag: "glyf"; data: glyf })
+	tables.Push(TableBlob{ tag: "head"; data: head })
+	tables.Push(TableBlob{ tag: "hhea"; data: hhea })
+	tables.Push(TableBlob{ tag: "hmtx"; data: hmtx })
+	tables.Push(TableBlob{ tag: "loca"; data: loca })
+	tables.Push(TableBlob{ tag: "maxp"; data: maxp })
+
+	let out: List[U8] = []
+	T_PushU32(out, 0x00010000)
+	T_PushU16(out, tables.Len())
+	T_PushU16(out, 0)
+	T_PushU16(out, 0)
+	T_PushU16(out, 0)
+	let headerLen = 12 + tables.Len() * 16
+	var dataOff = headerLen
+	i = 0
+	for i < tables.Len() {
+		let tb = tables[i]
+		T_PushTag(out, tb.tag)
+		T_PushU32(out, 0)
+		T_PushU32(out, dataOff)
+		T_PushU32(out, tb.data.Len())
+		let padded = (tb.data.Len() + 3) / 4 * 4
+		dataOff += padded
+		i += 1
+	}
+	for tb in tables {
+		T_PushBytes(out, tb.data)
+		for out.Len() % 4 != 0 {
+			out.Push(0 as U8)
+		}
+	}
+	out
+}
+
+fun T_FindTableRecord(data: List[U8], tag: String) -> I64 {
+	let numTables = T_ReadU16(data, 4)
+	var i: I64 = 0
+	for i < numTables {
+		let rec = 12 + i * 16
+		if data[rec] == tag.ByteAt(0) && data[rec + 1] == tag.ByteAt(1) && data[rec + 2] == tag.ByteAt(2) && data[rec + 3] == tag.ByteAt(3) {
+			return rec
+		}
+		i += 1
+	}
+	-1
+}
+
+fun T_NextRand(var state: U64) -> U64 {
+	state = state ^ state << 13u64
+	state = state ^ state >> 7u64
+	state = state ^ state << 17u64
+	state
+}
+
+fun T_TryParseAndRaster(font: Font) {
+	match font.RasterizeCodepoint('A' as U32, 16.0) {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+	match font.Rasterize(36 as U32, 12.0) {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+	match font.GlyphOutlineOf(36 as U32) {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+	match font.GlyphMetricsOf(36 as U32) {
+		.Ok(_) => {}
+		.Err(_) => {}
+	}
+}
+
+// --- Required tests ---
+
+@Test
+fun TestFontParseTestFont(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(font.UnitsPerEm(), 1000)
+	t.Equal(font.Ascent(), 1069)
+	t.Equal(font.Descent(), -293)
+	t.Equal(font.LineGap(), 0)
+	t.Equal(font.FamilyName(), "Noto Sans")
+	t.Equal(font.StyleName(), "Regular")
+	t.Assert(font.FamilyName().Len() > 0, "FamilyName must be non-empty")
+	t.Assert(font.GlyphId('A' as U32) != 0u32, "GlyphId('A') must be non-zero")
+	t.Equal(font.GlyphId('A' as U32), 36u32)
+	let notdef = match font.GlyphMetricsOf(0u32) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("GlyphMetricsOf(0) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(notdef.advanceWidth, 600)
+	t.Equal(notdef.leftSideBearing, 94)
+	let space = match font.GlyphMetricsOf(font.GlyphId(' ' as U32)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("GlyphMetricsOf(space) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(space.advanceWidth, 260)
+	t.Equal(space.leftSideBearing, 0)
+	// unitsPerEmHint validation
+	let hinted = FontOptions{ unitsPerEmHint: 1000 }
+	match Font.Parse(data, hinted) {
+		.Ok(f) => t.Equal(f.UnitsPerEm(), 1000)
+		.Err(e) => t.Fail("Parse with matching unitsPerEmHint failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestCmapFormat4And12(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	// Format 4 (BMP) mappings.
+	t.Equal(font.GlyphId('A' as U32), 36u32)
+	t.Equal(font.GlyphId('g' as U32), 74u32)
+	t.Equal(font.GlyphId(' ' as U32), 3u32)
+	t.Equal(font.GlyphId(0x00E9 as U32), 171u32)
+	t.Equal(font.GlyphId(0x20AC as U32), 538u32)
+	t.Equal(font.GlyphId(0 as U32), 1u32)
+	// Format 12 (non-BMP) mapping: U+10780 exists only in this font's format 12 subtable.
+	t.Equal(font.GlyphId(0x10780 as U32), 3796u32)
+	// Missing code points map to .notdef (0).
+	t.Equal(font.GlyphId(0x1F600 as U32), 0u32)
+	t.Equal(font.GlyphId(0x0378 as U32), 0u32)
+
+	// Synthetic font with only a format 4 subtable (maps 'A' -> glyph 1).
+	let synth = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(10, 10, 50, 50)])
+	let sf = match Font.Parse(synth, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("synthetic Parse failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sf.GlyphId('A' as U32), 1u32)
+	t.Equal(sf.GlyphId('B' as U32), 0u32)
+	t.Equal(sf.GlyphId(0x1F600 as U32), 0u32)
+}
+
+@Test
+fun TestGlyphMetricsGolden(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let a = match font.GlyphMetricsOf(font.GlyphId('A' as U32)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("A metrics failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(a.advanceWidth, 639)
+	t.Equal(a.leftSideBearing, 0)
+	let g = match font.GlyphMetricsOf(font.GlyphId('g' as U32)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("g metrics failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(g.advanceWidth, 615)
+	t.Equal(g.leftSideBearing, 55)
+	let sp = match font.GlyphMetricsOf(font.GlyphId(' ' as U32)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("space metrics failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sp.advanceWidth, 260)
+	t.Equal(sp.leftSideBearing, 0)
+	let eacute = match font.GlyphMetricsOf(font.GlyphId(0x00E9 as U32)) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("eacute metrics failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(eacute.advanceWidth, 564)
+	t.Equal(eacute.leftSideBearing, 55)
+	// Out-of-range glyph id.
+	match font.GlyphMetricsOf(99999u32) {
+		.Ok(_) => t.Fail("GlyphMetricsOf(out of range) should fail")
+		.Err(e) => T_AssertKind(t, e.kind, .GlyphNotFound, "metrics out of range")
+	}
+}
+
+@Test
+fun TestGlyphOutlineSimple(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let out = match font.GlyphOutlineOf(font.GlyphId('A' as U32)) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("GlyphOutlineOf('A') failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(out.contours.Len(), 2)
+	t.Equal(out.contours[0].Len(), 8)
+	t.Equal(out.contours[1].Len(), 19)
+	var total = 0
+	for c in out.contours {
+		total += c.Len()
+	}
+	t.Equal(total, 27)
+	t.Equal(out.xMin, 0)
+	t.Equal(out.yMin, 0)
+	t.Equal(out.xMax, 638)
+	t.Equal(out.yMax, 717)
+	match font.GlyphOutlineOf(99999u32) {
+		.Ok(_) => t.Fail("GlyphOutlineOf(out of range) should fail")
+		.Err(e) => T_AssertKind(t, e.kind, .GlyphNotFound, "outline out of range")
+	}
+}
+
+@Test
+fun TestGlyphOutlineComposite(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	// Noto Sans 'é' is a composite of 'e' + acute accent (3 contours after resolution).
+	let eacute = match font.GlyphOutlineOf(font.GlyphId(0x00E9 as U32)) {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("GlyphOutlineOf('é') failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(eacute.contours.Len(), 3)
+	t.Equal(eacute.xMin, 55)
+	t.Equal(eacute.yMin, -10)
+	t.Equal(eacute.xMax, 513)
+	t.Equal(eacute.yMax, 766)
+	var total = 0
+	for c in eacute.contours {
+		total += c.Len()
+	}
+	t.Equal(total, 172)
+
+	// Nested composite depth: 8 composite levels are accepted, 9 are rejected.
+	let chain8: List[List[U8]] = []
+	chain8.Push(T_SimpleSquare(0, 0, 100, 100))
+	var k: I64 = 1
+	for k <= 8 {
+		chain8.Push(T_BuildCompositeGlyph([.(k - 1, 1, 2)]))
+		k += 1
+	}
+	let f8data = T_BuildSyntheticFont(chain8)
+	let f8 = match Font.Parse(f8data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("chain8 Parse failed: " + e.ToString())
+			return
+		}
+	}
+	match f8.GlyphOutlineOf(8 as U32) {
+		.Ok(o) => {
+			t.Equal(o.contours.Len(), 1)
+			t.Equal(o.contours[0].Len(), 4)
+			t.Equal(o.contours[0][0].0, 8.0)
+			t.Equal(o.contours[0][0].1, 16.0)
+		}
+		.Err(e) => t.Fail("chain8 outline failed: " + e.ToString())
+	}
+
+	let chain9: List[List[U8]] = []
+	chain9.Push(T_SimpleSquare(0, 0, 100, 100))
+	k = 1
+	for k <= 9 {
+		chain9.Push(T_BuildCompositeGlyph([.(k - 1, 1, 2)]))
+		k += 1
+	}
+	let f9data = T_BuildSyntheticFont(chain9)
+	let f9 = match Font.Parse(f9data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("chain9 Parse failed: " + e.ToString())
+			return
+		}
+	}
+	T_AssertOutlineErr(t, f9, 9u32, .BadComposite, "composite depth > 8")
+
+	// Scaled composite: 0.5 scale via WE_HAVE_A_SCALE plus (10, 20) translation.
+	let scaledData = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_BuildCompositeTransform(0, 10, 20, 0x0008, 8192, 0, 0, 0)])
+	let sf = match Font.Parse(scaledData, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("scaled Parse failed: " + e.ToString())
+			return
+		}
+	}
+	match sf.GlyphOutlineOf(1u32) {
+		.Ok(o) => {
+			t.Equal(o.contours.Len(), 1)
+			t.Equal(o.contours[0].Len(), 4)
+			t.Equal(o.contours[0][0].0, 10.0)
+			t.Equal(o.contours[0][0].1, 20.0)
+			t.Equal(o.contours[0][1].0, 60.0)
+			t.Equal(o.contours[0][1].1, 20.0)
+			t.Equal(o.contours[0][2].0, 60.0)
+			t.Equal(o.contours[0][2].1, 70.0)
+			t.Equal(o.contours[0][3].0, 10.0)
+			t.Equal(o.contours[0][3].1, 70.0)
+		}
+		.Err(e) => t.Fail("scaled outline failed: " + e.ToString())
+	}
+
+	// X/Y scale composite: x*0.5, y*0.25.
+	let xyData = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_BuildCompositeTransform(0, 0, 0, 0x0040, 8192, 0, 0, 4096)])
+	let xyf = match Font.Parse(xyData, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("xy scale Parse failed: " + e.ToString())
+			return
+		}
+	}
+	match xyf.GlyphOutlineOf(1u32) {
+		.Ok(o) => {
+			t.Equal(o.contours[0][2].0, 50.0)
+			t.Equal(o.contours[0][2].1, 25.0)
+		}
+		.Err(e) => t.Fail("xy scale outline failed: " + e.ToString())
+	}
+
+	// Two-by-two transform: swap x and y (a=0, b=1, c=1, d=0).
+	let matData = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_BuildCompositeTransform(0, 0, 0, 0x0080, 0, 16384, 16384, 0)])
+	let mf = match Font.Parse(matData, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("2x2 Parse failed: " + e.ToString())
+			return
+		}
+	}
+	match mf.GlyphOutlineOf(1u32) {
+		.Ok(o) => {
+			t.Equal(o.contours[0][1].0, 0.0)
+			t.Equal(o.contours[0][1].1, 100.0)
+			t.Equal(o.contours[0][3].0, 100.0)
+			t.Equal(o.contours[0][3].1, 0.0)
+		}
+		.Err(e) => t.Fail("2x2 outline failed: " + e.ToString())
+	}
+}
+
+@Test
+fun TestRasterizeGoldenHash(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let a16 = match font.RasterizeCodepoint('A' as U32, 16.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize A@16 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(a16.width, 11)
+	t.Equal(a16.height, 12)
+	t.Equal(a16.left, 0)
+	t.Equal(a16.top, 12)
+	t.Equal(a16.advancePx, 10)
+	t.Equal(a16.coverage.Len(), 11 * 12)
+	t.Equal(T_Fnv1a64Hex(a16.coverage), "560eda7eb3f0551f")
+
+	let a32 = match font.Rasterize(font.GlyphId('A' as U32), 32.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize A@32 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(a32.width, 21)
+	t.Equal(a32.height, 23)
+	t.Equal(a32.left, 0)
+	t.Equal(a32.top, 23)
+	t.Equal(a32.advancePx, 20)
+	t.Equal(a32.coverage.Len(), 21 * 23)
+	t.Equal(T_Fnv1a64Hex(a32.coverage), "dc129c96fad80c03")
+}
+
+@Test
+fun TestRasterizeEmptyGlyph(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let sp16 = match font.RasterizeCodepoint(' ' as U32, 16.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize space@16 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sp16.width, 0)
+	t.Equal(sp16.height, 0)
+	t.Equal(sp16.left, 0)
+	t.Equal(sp16.top, 0)
+	t.Equal(sp16.advancePx, 4)
+	t.Equal(sp16.coverage.Len(), 0)
+	let sp32 = match font.Rasterize(font.GlyphId(' ' as U32), 32.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize space@32 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sp32.width, 0)
+	t.Equal(sp32.height, 0)
+	t.Equal(sp32.advancePx, 8)
+	t.Equal(sp32.coverage.Len(), 0)
+}
+
+@Test
+fun TestRasterizeTooLarge(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let small = match Font.Parse(data, FontOptions{ maxGlyphBitmapPx: 8 }) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Parse with maxGlyphBitmapPx=8 failed: " + e.ToString())
+			return
+		}
+	}
+	T_AssertRasterErr(t, small, fontIdA(), 100.0, .TooLarge, "A@100 with max 8")
+	T_AssertRasterErr(t, small, fontIdA(), 32.0, .TooLarge, "A@32 with max 8")
+
+	// Invalid FontOptions.
+	T_AssertParseErr(t, data, FontOptions{ maxGlyphBitmapPx: 0 }, .InvalidConfig, "maxGlyphBitmapPx=0")
+	T_AssertParseErr(t, data, FontOptions{ maxGlyphBitmapPx: 5000 }, .InvalidConfig, "maxGlyphBitmapPx too large")
+	T_AssertParseErr(t, data, FontOptions{ unitsPerEmHint: 999 }, .InvalidConfig, "unitsPerEmHint mismatch")
+
+	// Invalid emPx.
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	T_AssertRasterErr(t, font, fontIdA(), 0.0, .InvalidConfig, "emPx=0")
+	T_AssertRasterErr(t, font, fontIdA(), -4.0, .InvalidConfig, "emPx negative")
+}
+
+fun fontIdA() -> U32 {
+	36u32
+}
+
+@Test
+fun TestFontParseRejects(t: ^testing.Test) {
+	let opts = FontOptions{}
+	// Empty input.
+	T_AssertParseErr(t, [], opts, .Truncated, "empty data")
+
+	let base = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(10, 10, 50, 50)])
+	match Font.Parse(base, opts) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("baseline synthetic font should parse: " + e.ToString())
+	}
+
+	// Bad magic.
+	let badMagic = T_CloneBytes(base)
+	T_WriteU32(badMagic, 0, 0xDEADBEEF)
+	T_AssertParseErr(t, badMagic, opts, .BadMagic, "bad magic")
+
+	// Truncated head (directory length says 20 < 54).
+	let truncHead = T_CloneBytes(base)
+	let headRec = T_FindTableRecord(truncHead, "head")
+	t.Assert(headRec >= 0, "head table record must exist")
+	T_WriteU32(truncHead, headRec + 12, 20)
+	T_AssertParseErr(t, truncHead, opts, .Truncated, "truncated head")
+
+	// Missing cmap (rename tag so directory no longer contains cmap).
+	let missingCmap = T_CloneBytes(base)
+	let cmapRec = T_FindTableRecord(missingCmap, "cmap")
+	t.Assert(cmapRec >= 0, "cmap table record must exist")
+	T_WriteU32(missingCmap, cmapRec, 0x786D6370)
+	T_AssertParseErr(t, missingCmap, opts, .UnsupportedTable, "missing cmap")
+
+	// Bad cmap subtable offset (points at end of cmap table, within file).
+	let badCmap = T_CloneBytes(base)
+	let cmapRec2 = T_FindTableRecord(badCmap, "cmap")
+	let cmapOff = T_ReadU32(badCmap, cmapRec2 + 8)
+	let cmapLen = T_ReadU32(badCmap, cmapRec2 + 12)
+	T_WriteU32(badCmap, cmapOff + 8, cmapLen)
+	T_AssertParseErr(t, badCmap, opts, .BadCmap, "bad cmap offset")
+
+	// loca out of bounds.
+	let badLoca = T_CloneBytes(base)
+	let locaRec = T_FindTableRecord(badLoca, "loca")
+	t.Assert(locaRec >= 0, "loca table record must exist")
+	let locaOff = T_ReadU32(badLoca, locaRec + 8)
+	T_WriteU32(badLoca, locaOff, 0x00100000)
+	T_AssertParseErr(t, badLoca, opts, .Truncated, "loca out of bounds")
+
+	// Composite cycle: glyph 1 -> glyph 2 -> glyph 1.
+	let cycleData = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_BuildCompositeGlyph([.(2, 0, 0)]), T_BuildCompositeGlyph([.(1, 0, 0)])])
+	let cycleFont = match Font.Parse(cycleData, opts) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("cycle font should parse structurally: " + e.ToString())
+			return
+		}
+	}
+	T_AssertOutlineErr(t, cycleFont, 1u32, .BadComposite, "composite cycle")
+	T_AssertRasterErr(t, cycleFont, 1u32, 16.0, .BadComposite, "composite cycle raster")
+
+	// Truncated/malformed sample file in testdata.
+	let malformed = T_LoadBytes("testdata/malformed.ttf")
+	t.Assert(malformed.Len() > 0, "testdata/malformed.ttf missing")
+	T_AssertParseErr(t, malformed, opts, .Truncated, "malformed sample")
+}
+
+@Test
+fun TestFontFuzzNoPanic(t: ^testing.Test) {
+	let base = T_LoadTestFont(t)
+	let opts = FontOptions{}
+	let len = base.Len()
+	let mutated = T_CloneBytes(base)
+	var state: U64 = 0x123456789ABCDEFu64
+	var i: I64 = 0
+	for i < 1000 {
+		if i % 2 == 0 {
+			let r = T_NextRand(var state)
+			let cut = 1 + (r % len as U64) as I64
+			var trunc: List[U8] = []
+			var j: I64 = 0
+			for j < cut {
+				trunc.Push(base[j])
+				j += 1
+			}
+			match Font.Parse(trunc, opts) {
+				.Ok(f) => T_TryParseAndRaster(f)
+				.Err(_) => {}
+			}
+		} else {
+			let r1 = T_NextRand(var state)
+			let r2 = T_NextRand(var state)
+			let idx = (r1 % len as U64) as I64
+			let flip = (r2 % 256u64) as I64
+			let old = mutated[idx]
+			mutated[idx] = (old as I64 ^ flip) as U8
+			match Font.Parse(mutated, opts) {
+				.Ok(f) => T_TryParseAndRaster(f)
+				.Err(_) => {}
+			}
+			mutated[idx] = old
+		}
+		i += 1
+	}
+	t.Assert(true, "1000 mutated Parse/Rasterize iterations completed without panic")
+}

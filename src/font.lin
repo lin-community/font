@@ -1,0 +1,231 @@
+//! Pure-Lin TrueType (`glyf`/`loca`) font parser and anti-aliased glyph rasterizer.
+//!
+//! Scope: TrueType outlines only (sfnt `0x00010000` / `'true'`), simple and composite
+//! `glyf` glyphs, `cmap` format 4 (BMP) and 12 (full Unicode), and the `head`, `hhea`,
+//! `hmtx`, `maxp`, `loca`, `glyf`, `cmap`, and optional `name` tables. No CFF/OTF, shaping
+//! (GSUB/GPOS), BiDi, color fonts, variable fonts, or SDF rendering.
+
+const MAX_GLYPH_BITMAP_PX: I64 = 4096
+const MAX_EM_PX: F64 = 1000000.0
+const OUTLINE_FLATTEN_TOLERANCE: F64 = 0.25
+const RASTER_FLATTEN_TOLERANCE: F64 = 0.25
+
+/// Parsed, immutable TrueType font.
+///
+/// `Font` is a value type whose fields reference immutable parsed tables; copying a `Font`
+/// shares the underlying byte buffer and parsed table metadata. The caller must not mutate
+/// the `data` list passed to `Font.Parse` afterwards.
+pub struct Font {
+	data: List[U8]
+	options: FontOptions
+	unitsPerEm: I64
+	ascender: I64
+	descender: I64
+	lineGap: I64
+	familyName: String
+	styleName: String
+	numGlyphs: I64
+	numberOfHMetrics: I64
+	hmtxOffset: I64
+	hmtxLength: I64
+	glyf: GlyfSource
+	cmap: CmapTables
+}
+
+def Font {
+	/// Parses a TrueType font from `data`.
+	///
+	/// Validates the sfnt magic (`0x00010000` or `'true'`), required tables
+	/// (`head`/`hhea`/`hmtx`/`maxp`/`cmap`/`loca`/`glyf`), `loca` bounds, and the supported
+	/// `cmap` subtables. Whole-file checksums (including `head.checkSumAdjustment`) are not
+	/// verified. `opts.unitsPerEmHint`, when nonzero, must match `head.unitsPerEm`.
+	pub fun Parse(data: List[U8], opts: FontOptions) -> Font ! FontError {
+		if opts.maxGlyphBitmapPx < 1 || opts.maxGlyphBitmapPx > MAX_GLYPH_BITMAP_PX {
+			return .Err(FontError.New(.InvalidConfig, "font: maxGlyphBitmapPx must be in 1..=4096"))
+		}
+		if opts.unitsPerEmHint < 0 || opts.unitsPerEmHint > 16384 {
+			return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint must be in 0..=16384"))
+		}
+		let tables = try ParseTableDirectory(data)
+		if !HasRecord(tables.head) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing head table"))
+		}
+		if !HasRecord(tables.hhea) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing hhea table"))
+		}
+		if !HasRecord(tables.hmtx) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing hmtx table"))
+		}
+		if !HasRecord(tables.maxp) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing maxp table"))
+		}
+		if !HasRecord(tables.cmap) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing cmap table"))
+		}
+		if !HasRecord(tables.loca) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing loca table"))
+		}
+		if !HasRecord(tables.glyf) {
+			return .Err(FontError.New(.UnsupportedTable, "font: missing glyf table"))
+		}
+
+		let head = try ParseHead(data, tables.head)
+		if opts.unitsPerEmHint != 0 && opts.unitsPerEmHint != head.unitsPerEm {
+			return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint does not match head.unitsPerEm"))
+		}
+		let hhea = try ParseHhea(data, tables.hhea)
+		let maxp = try ParseMaxp(data, tables.maxp)
+		try ValidateHmtx(data, tables.hmtx, hhea.numberOfHMetrics, maxp.numGlyphs)
+		let cmap = try ParseCmapTables(data, tables.cmap.offset, tables.cmap.length)
+		let glyf = GlyfSource{
+			data: data
+			locaOffset: tables.loca.offset
+			locaLength: tables.loca.length
+			glyfOffset: tables.glyf.offset
+			glyfLength: tables.glyf.length
+			locFormat: head.indexToLocFormat
+			numGlyphs: maxp.numGlyphs
+		}
+		try ValidateLoca(glyf)
+		let names = ParseNameTable(data, tables.name)
+		.Ok(Font{
+			data: data
+			options: opts
+			unitsPerEm: head.unitsPerEm
+			ascender: hhea.ascender
+			descender: hhea.descender
+			lineGap: hhea.lineGap
+			familyName: names.0
+			styleName: names.1
+			numGlyphs: maxp.numGlyphs
+			numberOfHMetrics: hhea.numberOfHMetrics
+			hmtxOffset: tables.hmtx.offset
+			hmtxLength: tables.hmtx.length
+			glyf: glyf
+			cmap: cmap
+		})
+	}
+
+	/// Font design units per em (`head.unitsPerEm`).
+	pub fun UnitsPerEm(self) -> I64 {
+		self.unitsPerEm
+	}
+
+	/// Horizontal ascender in font units (`hhea.ascender`, normally positive).
+	pub fun Ascent(self) -> I64 {
+		self.ascender
+	}
+
+	/// Horizontal descender in font units (`hhea.descender`, normally negative).
+	pub fun Descent(self) -> I64 {
+		self.descender
+	}
+
+	/// Horizontal line gap in font units (`hhea.lineGap`).
+	pub fun LineGap(self) -> I64 {
+		self.lineGap
+	}
+
+	/// Family name from `name` table nameID 1, decoded UTF-16BE to UTF-8 (`""` when absent).
+	pub fun FamilyName(self) -> String {
+		self.familyName
+	}
+
+	/// Style/subfamily name from `name` table nameID 2 (`""` when absent).
+	pub fun StyleName(self) -> String {
+		self.styleName
+	}
+
+	/// Maps a Unicode code point to a glyph id, trying `cmap` format 12 then format 4.
+	/// Returns `0` (`.notdef`) when there is no mapping.
+	pub fun GlyphId(self, codepoint: U32) -> U32 {
+		LookupGlyphId(self.data, self.cmap, codepoint)
+	}
+
+	/// Reads horizontal metrics for `glyphId` in font units.
+	pub fun GlyphMetricsOf(self, glyphId: U32) -> GlyphMetrics ! FontError {
+		let gid = glyphId as I64
+		if gid < 0 || gid >= self.numGlyphs {
+			return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
+		}
+		ReadHmtxMetrics(self.data, self.hmtxOffset, self.numberOfHMetrics, gid)
+	}
+
+	/// Returns the flattened outline (font units) and bounding box of `glyphId`.
+	pub fun GlyphOutlineOf(self, glyphId: U32) -> GlyphOutline ! FontError {
+		let gid = glyphId as I64
+		let raw = try ParseRawGlyph(self.glyf, gid)
+		let contours = FlattenRawContours(raw.contours, 1.0, OUTLINE_FLATTEN_TOLERANCE)
+		.Ok(GlyphOutline{
+			contours: contours
+			xMin: raw.xMin
+			yMin: raw.yMin
+			xMax: raw.xMax
+			yMax: raw.yMax
+		})
+	}
+
+	/// Rasterizes `glyphId` at `emPx` pixels per em with scanline nonzero winding fill and
+	/// 4x4 subpixel coverage. Empty glyphs produce `0x0` bitmaps but keep their scaled advance.
+	pub fun Rasterize(self, glyphId: U32, emPx: F64) -> GlyphBitmap ! FontError {
+		if emPx != emPx || emPx <= 0.0 {
+			return .Err(FontError.New(.InvalidConfig, "font: emPx must be a positive finite number"))
+		}
+		if emPx > MAX_EM_PX {
+			return .Err(FontError.New(.TooLarge, "font: emPx exceeds safe rasterization limit"))
+		}
+		let gid = glyphId as I64
+		if gid < 0 || gid >= self.numGlyphs {
+			return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
+		}
+		let raw = try ParseRawGlyph(self.glyf, gid)
+		let metrics = try ReadHmtxMetrics(self.data, self.hmtxOffset, self.numberOfHMetrics, gid)
+		let scale = emPx / self.unitsPerEm as F64
+		let advancePx = RoundToI64(metrics.advanceWidth as F64 * scale)
+		if raw.contours.Len() == 0 {
+			return .Ok(GlyphBitmap{
+				width: 0
+				height: 0
+				left: 0
+				top: 0
+				advancePx: advancePx
+				coverage: []
+			})
+		}
+		let left = FloorToI64(raw.xMin as F64 * scale)
+		let right = CeilToI64(raw.xMax as F64 * scale)
+		let top = CeilToI64(raw.yMax as F64 * scale)
+		let bottom = FloorToI64(raw.yMin as F64 * scale)
+		let width = right - left
+		let height = top - bottom
+		if width <= 0 || height <= 0 {
+			return .Ok(GlyphBitmap{
+				width: 0
+				height: 0
+				left: 0
+				top: 0
+				advancePx: advancePx
+				coverage: []
+			})
+		}
+		if width > self.options.maxGlyphBitmapPx || height > self.options.maxGlyphBitmapPx {
+			return .Err(FontError.New(.TooLarge, "font: glyph bitmap exceeds maxGlyphBitmapPx"))
+		}
+		let contours = FlattenRawContours(raw.contours, scale, RASTER_FLATTEN_TOLERANCE)
+		let coverage = RasterFillCoverage(contours, left, top, width, height)
+		.Ok(GlyphBitmap{
+			width: width
+			height: height
+			left: left
+			top: top
+			advancePx: advancePx
+			coverage: coverage
+		})
+	}
+
+	/// Resolves `codepoint` through `GlyphId` and rasterizes the resulting glyph (`0` if unmapped).
+	pub fun RasterizeCodepoint(self, codepoint: U32, emPx: F64) -> GlyphBitmap ! FontError {
+		let gid = LookupGlyphId(self.data, self.cmap, codepoint)
+		self.Rasterize(gid, emPx)
+	}
+}
