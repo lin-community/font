@@ -23,7 +23,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = "0.1.1"
+"lin-community/font" = "0.1.2"
 ```
 
 Then fetch:
