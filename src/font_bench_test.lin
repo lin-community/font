@@ -1,0 +1,107 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun BenchLoadFontBytes() -> List[U8] {
+	match fs.ReadBytes("testdata/NotoSans-Regular.ttf") {
+		.Ok(bytes) => bytes
+		.Err(_) => panic "font bench: cannot read testdata/NotoSans-Regular.ttf"
+	}
+}
+
+fun BenchParseFont() -> Font {
+	let data = BenchLoadFontBytes()
+	match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => panic ("font bench: Font.Parse failed: " + e.ToString())
+	}
+}
+
+@Bench
+fun BenchFontParse(b: ^testing.Bench) {
+	let data = BenchLoadFontBytes()
+	b.SetBytes(data.Len())
+	b.Iter(() => {
+		match Font.Parse(data, FontOptions{}) {
+			.Ok(f) => b.Keep(f)
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchCmapLookupMixed(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	b.SetBytes(64)
+	b.Iter(() => {
+		var sum: U32 = 0u32
+		var i: I64 = 0
+		for i < 16 {
+			sum += f.GlyphId('a' as U32 + i as U32)
+			sum += f.GlyphId(0x00E9u32 + i as U32)
+			sum += f.GlyphId(0x10780u32 + i as U32)
+			sum += f.GlyphId(0x20ACu32 + i as U32)
+			i += 1
+		}
+		b.Keep(sum)
+	})
+}
+
+@Bench
+fun BenchGlyphMetrics(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	b.SetBytes(0)
+	b.Iter(() => {
+		var sum: I64 = 0
+		var i: I64 = 0
+		for i < 64 {
+			match f.GlyphMetricsOf(i as U32) {
+				.Ok(m) => {
+					sum += m.advanceWidth + m.leftSideBearing
+				}
+				.Err(_) => {
+					sum += 1
+				}
+			}
+			i += 1
+		}
+		b.Keep(sum)
+	})
+}
+
+@Bench
+fun BenchGlyphOutlineA(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	b.SetBytes(0)
+	b.Iter(() => {
+		match f.GlyphOutlineOf(36u32) {
+			.Ok(o) => b.Keep(o.contours.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchRasterizeA32(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	b.SetBytes(0)
+	b.Iter(() => {
+		match f.Rasterize(36u32, 32.0) {
+			.Ok(bm) => b.Keep(bm.coverage.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchRasterizeCodepointG48(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	b.SetBytes(0)
+	b.Iter(() => {
+		match f.RasterizeCodepoint('g' as U32, 48.0) {
+			.Ok(bm) => b.Keep(bm.coverage.Len())
+			.Err(_) => b.Keep(0)
+		}
+	})
+}

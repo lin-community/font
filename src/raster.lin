@@ -1,8 +1,9 @@
 //! Scanline nonzero-winding polygon rasterizer with 4x4 subpixel coverage for glyph outlines.
 //!
-//! No `core.math.Sqrt` is used (see LIN_ISSUES.md ISSUE-028); only basic floating-point
-//! arithmetic and truncating conversions are needed.
+//! No `core.math.Sqrt` is used; only basic floating-point arithmetic and truncating
+//! conversions are needed.
 
+@NoGC
 fun FloorToI64(v: F64) -> I64 {
 	let i = v as I64
 	if i as F64 > v {
@@ -12,6 +13,7 @@ fun FloorToI64(v: F64) -> I64 {
 	}
 }
 
+@NoGC
 fun CeilToI64(v: F64) -> I64 {
 	let i = v as I64
 	if i as F64 < v {
@@ -21,6 +23,7 @@ fun CeilToI64(v: F64) -> I64 {
 	}
 }
 
+@NoGC
 fun RoundToI64(v: F64) -> I64 {
 	if v >= 0.0 {
 		(v + 0.5) as I64
@@ -29,19 +32,49 @@ fun RoundToI64(v: F64) -> I64 {
 	}
 }
 
+/// `.rodata` lookup table for `round(hits * 255 / 16)` (`hits` in `0..=16`).
+const COVERAGE_TABLE: Array[U8, 17] = [0u8, 16u8, 32u8, 48u8, 64u8, 80u8, 96u8, 112u8, 128u8, 143u8, 159u8, 175u8, 191u8, 207u8, 223u8, 239u8, 255u8]
+
+@NoGC
+fun CoverageFromHits(hits: I64) -> U8 {
+	let h = if hits < 0 {
+		0
+	} else if hits > 16 {
+		16
+	} else {
+		hits
+	}
+	COVERAGE_TABLE[h]
+}
+
+struct RasterEdge {
+	x0: F64
+	y0: F64
+	x1: F64
+	y1: F64
+	dir: I64
+}
+
+struct RasterIntersection {
+	x: F64
+	dir: I64
+}
+
+struct RasterInterval {
+	start: F64
+	end: F64
+}
+
 /// Inserts `x` into the sorted intersection list, keeping winding directions aligned.
-fun InsertIntersection(xs: List[F64], dirs: List[I64], x: F64, dir: I64) {
-	xs.Push(x)
-	dirs.Push(dir)
+fun InsertIntersection(xs: List[RasterIntersection], x: F64, dir: I64) {
+	xs.Push(RasterIntersection{ x: x; dir: dir })
 	var i = xs.Len() - 1
 	for i > 0 {
-		if xs[i - 1] <= x { break }
+		if xs[i - 1].x <= x { break }
 		xs[i] = xs[i - 1]
-		dirs[i] = dirs[i - 1]
 		i -= 1
 	}
-	xs[i] = x
-	dirs[i] = dir
+	xs[i] = RasterIntersection{ x: x; dir: dir }
 }
 
 /// Rasterizes flattened pixel-space contours into a `width * height` coverage bitmap.
@@ -54,27 +87,55 @@ fun InsertIntersection(xs: List[F64], dirs: List[I64], x: F64, dir: I64) {
 fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I64, width: I64, height: I64) -> List[U8] {
 	let total = width * height
 	let coverage: List[U8] = List[U8].WithCapacity(total)
-	var t: I64 = 0
-	for t < total {
-		coverage.Push(0 as U8)
-		t += 1
+	unsafe {
+		coverage.SetLen(total)
 	}
 	var edgeCount: I64 = 0
 	for contour in contours {
-		if contour.Len() >= 2 {
-			edgeCount += contour.Len()
+		let n = contour.Len()
+		if n >= 2 {
+			edgeCount += n
 		}
 	}
-	let intervalCap = edgeCount / 2 + 1
-	let xs: List[F64] = List[F64].WithCapacity(edgeCount)
-	let dirs: List[I64] = List[I64].WithCapacity(edgeCount)
-	let intervalStarts: List[F64] = List[F64].WithCapacity(intervalCap)
-	let intervalEnds: List[F64] = List[F64].WithCapacity(intervalCap)
+	let edges: List[RasterEdge] = List[RasterEdge].WithCapacity(edgeCount)
+	for contour in contours {
+		let n = contour.Len()
+		if n >= 2 {
+			var e: I64 = 0
+			for e < n {
+				let p0 = contour[e]
+				let p1 = contour[(e + 1) % n]
+				let x0 = p0.0
+				let y0 = p0.1
+				let x1 = p1.0
+				let y1 = p1.1
+				if y0 < y1 {
+					edges.Push(RasterEdge{
+						x0: x0
+						y0: y0
+						x1: x1
+						y1: y1
+						dir: 1
+					})
+				} else if y1 < y0 {
+					edges.Push(RasterEdge{
+						x0: x0
+						y0: y0
+						x1: x1
+						y1: y1
+						dir: -1
+					})
+				}
+				e += 1
+			}
+		}
+	}
+	let intervalCap = edges.Len() / 2 + 1
+	let xs: List[RasterIntersection] = List[RasterIntersection].WithCapacity(edges.Len())
+	let intervals: List[RasterInterval] = List[RasterInterval].WithCapacity(intervalCap)
 	let rowHits: List[I64] = List[I64].WithCapacity(width)
-	var cInit: I64 = 0
-	for cInit < width {
-		rowHits.Push(0)
-		cInit += 1
+	unsafe {
+		rowHits.SetLen(width)
 	}
 
 	var row: I64 = 0
@@ -89,49 +150,32 @@ fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I
 		for j < 4 {
 			let y = baseY + (j as F64 + 0.5) / 4.0
 			xs.Clear()
-			dirs.Clear()
-			for contour in contours {
-				let n = contour.Len()
-				if n >= 2 {
-					var e: I64 = 0
-					for e < n {
-						let p0 = contour[e]
-						let p1 = contour[(e + 1) % n]
-						let x0 = p0.0
-						let y0 = p0.1
-						let x1 = p1.0
-						let y1 = p1.1
-						var dir: I64 = 0
-						if y0 < y1 {
-							if y >= y0 && y < y1 {
-								dir = 1
-							}
-						} else if y1 < y0 {
-							if y >= y1 && y < y0 {
-								dir = -1
-							}
-						}
-						if dir != 0 {
-							let x = x0 + (y - y0) * (x1 - x0) / (y1 - y0)
-							InsertIntersection(xs, dirs, x, dir)
-						}
-						e += 1
+			for edge in edges {
+				if edge.dir > 0 {
+					if y >= edge.y0 && y < edge.y1 {
+						let x = edge.x0 + (y - edge.y0) * (edge.x1 - edge.x0) / (edge.y1 - edge.y0)
+						InsertIntersection(xs, x, 1)
+					}
+				} else {
+					if y >= edge.y1 && y < edge.y0 {
+						let x = edge.x0 + (y - edge.y0) * (edge.x1 - edge.x0) / (edge.y1 - edge.y0)
+						InsertIntersection(xs, x, -1)
 					}
 				}
 			}
 
-			intervalStarts.Clear()
-			intervalEnds.Clear()
+			intervals.Clear()
 			var winding: I64 = 0
 			var startX: F64 = 0.0
 			var k: I64 = 0
-			for k < xs.Len() {
-				let x = xs[k]
+			let nI = xs.Len()
+			for k < nI {
+				let x = xs[k].x
 				var dsum: I64 = 0
 				var kk = k
-				for kk < xs.Len() {
-					if xs[kk] != x { break }
-					dsum += dirs[kk]
+				for kk < nI {
+					if xs[kk].x != x { break }
+					dsum += xs[kk].dir
 					kk += 1
 				}
 				k = kk
@@ -140,11 +184,12 @@ fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I
 				if prev == 0 && winding != 0 {
 					startX = x
 				} else if prev != 0 && winding == 0 {
-					intervalStarts.Push(startX)
-					intervalEnds.Push(x)
+					intervals.Push(RasterInterval{ start: startX; end: x })
 				}
 			}
 
+			let nIntervals = intervals.Len()
+			var q: I64 = 0
 			var col: I64 = 0
 			for col < width {
 				let leftX = (left + col) as F64
@@ -152,16 +197,10 @@ fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I
 				var s: I64 = 0
 				for s < 4 {
 					let sx = leftX + (s as F64 + 0.5) / 4.0
-					var inside = false
-					var q: I64 = 0
-					for q < intervalStarts.Len() {
-						if sx >= intervalStarts[q] && sx < intervalEnds[q] {
-							inside = true
-							break
-						}
+					for q < nIntervals && sx >= intervals[q].end {
 						q += 1
 					}
-					if inside {
+					if q < nIntervals && sx >= intervals[q].start {
 						hits += 1
 					}
 					s += 1
@@ -172,17 +211,10 @@ fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I
 			j += 1
 		}
 
+		let rowBase = row * width
 		var c: I64 = 0
 		for c < width {
-			let count = rowHits[c]
-			let cov = (count * 255 + 8) / 16
-			if cov <= 0 {
-				coverage[row * width + c] = 0 as U8
-			} else if cov >= 255 {
-				coverage[row * width + c] = 255 as U8
-			} else {
-				coverage[row * width + c] = cov as U8
-			}
+			coverage[rowBase + c] = CoverageFromHits(rowHits[c])
 			c += 1
 		}
 		row += 1

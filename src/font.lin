@@ -16,8 +16,9 @@ const RASTER_FLATTEN_TOLERANCE: F64 = 0.25
 /// shares the underlying byte buffer and parsed table metadata. The caller must not mutate
 /// the `data` list passed to `Font.Parse` afterwards.
 pub struct Font {
+	/// Retains the caller's immutable font bytes alive for the zero-copy `glyf.data` slice.
 	data: List[U8]
-	options: FontOptions
+	maxBitmapPx: I64
 	unitsPerEm: I64
 	ascender: I64
 	descender: I64
@@ -27,7 +28,6 @@ pub struct Font {
 	numGlyphs: I64
 	numberOfHMetrics: I64
 	hmtxOffset: I64
-	hmtxLength: I64
 	glyf: GlyfSource
 	cmap: CmapTables
 }
@@ -46,7 +46,8 @@ def Font {
 		if opts.unitsPerEmHint < 0 || opts.unitsPerEmHint > 16384 {
 			return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint must be in 0..=16384"))
 		}
-		let tables = try ParseTableDirectory(data)
+		let bytes = data.AsSlice()
+		let tables = try ParseTableDirectory(bytes)
 		if !HasRecord(tables.head) {
 			return .Err(FontError.New(.UnsupportedTable, "font: missing head table"))
 		}
@@ -69,16 +70,16 @@ def Font {
 			return .Err(FontError.New(.UnsupportedTable, "font: missing glyf table"))
 		}
 
-		let head = try ParseHead(data, tables.head)
+		let head = try ParseHead(bytes, tables.head)
 		if opts.unitsPerEmHint != 0 && opts.unitsPerEmHint != head.unitsPerEm {
 			return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint does not match head.unitsPerEm"))
 		}
-		let hhea = try ParseHhea(data, tables.hhea)
-		let maxp = try ParseMaxp(data, tables.maxp)
-		try ValidateHmtx(data, tables.hmtx, hhea.numberOfHMetrics, maxp.numGlyphs)
-		let cmap = try ParseCmapTables(data, tables.cmap.offset, tables.cmap.length)
+		let hhea = try ParseHhea(bytes, tables.hhea)
+		let maxp = try ParseMaxp(bytes, tables.maxp)
+		try ValidateHmtx(bytes, tables.hmtx, hhea.numberOfHMetrics, maxp.numGlyphs)
+		let cmap = try ParseCmapTables(bytes, tables.cmap.offset, tables.cmap.length)
 		let glyf = GlyfSource{
-			data: data
+			data: bytes
 			locaOffset: tables.loca.offset
 			locaLength: tables.loca.length
 			glyfOffset: tables.glyf.offset
@@ -87,10 +88,10 @@ def Font {
 			numGlyphs: maxp.numGlyphs
 		}
 		try ValidateLoca(glyf)
-		let names = ParseNameTable(data, tables.name)
+		let names = ParseNameTable(bytes, tables.name)
 		.Ok(Font{
 			data: data
-			options: opts
+			maxBitmapPx: opts.maxGlyphBitmapPx
 			unitsPerEm: head.unitsPerEm
 			ascender: hhea.ascender
 			descender: hhea.descender
@@ -100,7 +101,6 @@ def Font {
 			numGlyphs: maxp.numGlyphs
 			numberOfHMetrics: hhea.numberOfHMetrics
 			hmtxOffset: tables.hmtx.offset
-			hmtxLength: tables.hmtx.length
 			glyf: glyf
 			cmap: cmap
 		})
@@ -139,7 +139,7 @@ def Font {
 	/// Maps a Unicode code point to a glyph id, trying `cmap` format 12 then format 4.
 	/// Returns `0` (`.notdef`) when there is no mapping.
 	pub fun GlyphId(self, codepoint: U32) -> U32 {
-		LookupGlyphId(self.data, self.cmap, codepoint)
+		LookupGlyphId(self.glyf.data, self.cmap, codepoint)
 	}
 
 	/// Reads horizontal metrics for `glyphId` in font units.
@@ -148,7 +148,7 @@ def Font {
 		if gid < 0 || gid >= self.numGlyphs {
 			return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
 		}
-		ReadHmtxMetrics(self.data, self.hmtxOffset, self.numberOfHMetrics, gid)
+		ReadHmtxMetrics(self.glyf.data, self.hmtxOffset, self.numberOfHMetrics, gid)
 	}
 
 	/// Returns the flattened outline (font units) and bounding box of `glyphId`.
@@ -179,7 +179,7 @@ def Font {
 			return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
 		}
 		let raw = try ParseRawGlyph(self.glyf, gid)
-		let metrics = try ReadHmtxMetrics(self.data, self.hmtxOffset, self.numberOfHMetrics, gid)
+		let metrics = try ReadHmtxMetrics(self.glyf.data, self.hmtxOffset, self.numberOfHMetrics, gid)
 		let scale = emPx / self.unitsPerEm as F64
 		let advancePx = RoundToI64(metrics.advanceWidth as F64 * scale)
 		if raw.contours.Len() == 0 {
@@ -208,7 +208,7 @@ def Font {
 				coverage: []
 			})
 		}
-		if width > self.options.maxGlyphBitmapPx || height > self.options.maxGlyphBitmapPx {
+		if width > self.maxBitmapPx || height > self.maxBitmapPx {
 			return .Err(FontError.New(.TooLarge, "font: glyph bitmap exceeds maxGlyphBitmapPx"))
 		}
 		let contours = FlattenRawContours(raw.contours, scale, RASTER_FLATTEN_TOLERANCE)
@@ -225,7 +225,7 @@ def Font {
 
 	/// Resolves `codepoint` through `GlyphId` and rasterizes the resulting glyph (`0` if unmapped).
 	pub fun RasterizeCodepoint(self, codepoint: U32, emPx: F64) -> GlyphBitmap ! FontError {
-		let gid = LookupGlyphId(self.data, self.cmap, codepoint)
+		let gid = LookupGlyphId(self.glyf.data, self.cmap, codepoint)
 		self.Rasterize(gid, emPx)
 	}
 }

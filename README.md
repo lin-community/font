@@ -23,7 +23,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = "0.1.0"
+"lin-community/font" = "0.1.1"
 ```
 
 Then fetch:
@@ -38,22 +38,14 @@ lin fetch
 import font
 import std.fs
 
-fun ReadBytes(path: String) -> List[U8] {
-	let text = match fs.ReadText(path) {
-		.Ok(v) => v
-		.Err(_) => ""
-	}
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < text.Len() {
-		out.Push(text.ByteAt(i))
-		i += 1
-	}
-	out
-}
-
 pub fun Main() -> I64 {
-	let data = ReadBytes("testdata/NotoSans-Regular.ttf")
+	let data = match fs.ReadBytes("testdata/NotoSans-Regular.ttf") {
+		.Ok(bytes) => bytes
+		.Err(e) => {
+			Println("read error: " + e.ToString())
+			return 1
+		}
+	}
 	let f = match font.Font.Parse(data, font.FontOptions{}) {
 		.Ok(v) => v
 		.Err(e) => {
@@ -114,7 +106,7 @@ All public types live in the package module (`import font`); methods are availab
 - **Curves**: only quadratic TrueType segments (on/off-curve points with implied midpoints) exist in `glyf`; raster curves are adaptively subdivided with tolerance 0.25 px (flatness criterion `|2C - P0 - P1| / 4 <= 0.25`).
 - **Fill**: nonzero winding scanline fill; edges use half-open y intervals `[minY, maxY)`; intersections are sorted by x. Each pixel is sampled at 4x4 subpixel centers `x + (i + 0.5) / 4`, `y + (j + 0.5) / 4`; coverage is `round(hits * 255 / 16)` (`(hits * 255 + 8) / 16`).
 - **Empty glyphs**: glyphs with no contours (e.g. space) return `width = 0`, `height = 0`, `left = 0`, `top = 0`, `coverage = []`, while `advancePx` is still computed from `hmtx`.
-- **No `core.math.Sqrt`**: the rasterizer uses only basic arithmetic and truncating conversions (works around upstream ISSUE-028).
+- **No `core.math.Sqrt` dependency**: the rasterizer uses only basic arithmetic and truncating conversions.
 
 ### Error mapping notes
 
@@ -135,17 +127,28 @@ All public types live in the package module (`import font`); methods are availab
 - **`testdata/malformed.ttf`** — first 256 bytes of `NotoSans-Regular.ttf` (truncated table directory/tables), used as the corrupted-font sample test.
 - See `testdata/README.md` for the short provenance note.
 
+## Performance / 性能
+
+- Zero-copy parsing: the shared `List[U8]` input is viewed as `Slice[U8]` everywhere internally; table tags are 4-byte `.rodata` byte-slice constants compared with slice equality.
+- `.rodata` tables: coverage quantization uses a `const Array[U8, 17]` lookup table (no runtime multiply/divide per pixel).
+- `@NoGC` hot helpers: table reads (`PeekU16`/`PeekU32`/`PeekI16`, endian readers), CMAP format 4/12 lookups, raster rounding, and coverage quantization avoid GC safepoints.
+- `cmap` lookup: format 12 binary search and sorted format 4 binary search over validated segments (with a linear fallback for legacy non-strict tables).
+- Allocation-light outlines: adaptive flattening avoids temporary scaled/re-sequenced point lists; composite transform+translation runs in one pass for XY offsets.
+- Rasterizer: edges precomputed once per glyph, intersections/intervals stored in flat value lists, monotonic interval pointer scan for 4x4 subpixels, preallocated coverage/row-hit buffers (`WithCapacity` + `SetLen`).
+
 ## Development / 开发与测试
 
-Official Lin 0.19.2 gates:
+Official Lin 0.20.0 gates:
 
 ```bash
 lin fmt --check .
 lin check --deny-warnings .
 lin test --no-cache .
+lin test --no-cache --race .
+lin bench . --samples 5 --time 200ms
 ```
 
-Tests use only `std.fs`/`std.testing` in `src/font_test.lin`; non-test sources are pure Lin with no imports and no FFI.
+Tests use only `std.fs`/`std.testing` in `src/font_test.lin`; benchmarks live in `src/font_bench_test.lin` (`@Bench` covering parse, CMAP lookup, metrics, outline, and raster paths). Non-test sources are pure Lin (only `core.bits` is imported) with no FFI.
 
 ## Known Limitations / 已知限制
 

@@ -3,9 +3,8 @@
 /// Parsed metadata for one cmap subtable.
 struct CmapInfo {
 	offset: I64
-	format: I64
 	count: I64
-	length: I64
+	sorted: Bool
 }
 
 /// The supported cmap subtables selected for a font (format 4 and/or format 12).
@@ -20,7 +19,7 @@ fun CmapBad(msg: String) -> FontError {
 	FontError.New(.BadCmap, "font: " + msg)
 }
 
-fun CmapReadU16(data: List[U8], off: I64, tableEnd: I64) -> I64 ! FontError {
+fun CmapReadU16(data: Slice[U8], off: I64, tableEnd: I64) -> I64 ! FontError {
 	let v = try ReadU16Be(data, off)
 	if off < 0 || off + 2 > tableEnd {
 		return .Err(CmapBad("cmap read out of table bounds"))
@@ -28,7 +27,7 @@ fun CmapReadU16(data: List[U8], off: I64, tableEnd: I64) -> I64 ! FontError {
 	.Ok(v)
 }
 
-fun CmapReadU32(data: List[U8], off: I64, tableEnd: I64) -> I64 ! FontError {
+fun CmapReadU32(data: Slice[U8], off: I64, tableEnd: I64) -> I64 ! FontError {
 	let v = try ReadU32Be(data, off)
 	if off < 0 || off + 4 > tableEnd {
 		return .Err(CmapBad("cmap read out of table bounds"))
@@ -36,7 +35,7 @@ fun CmapReadU32(data: List[U8], off: I64, tableEnd: I64) -> I64 ! FontError {
 	.Ok(v)
 }
 
-fun ValidateCmap12(data: List[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontError {
+fun ValidateCmap12(data: Slice[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontError {
 	let fmt = try CmapReadU16(data, off, tableEnd)
 	if fmt != 12 {
 		return .Err(FontError.New(.UnsupportedTable, "font: unsupported cmap subtable format"))
@@ -56,9 +55,9 @@ fun ValidateCmap12(data: List[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontEr
 	var i: I64 = 0
 	for i < nGroups {
 		let goff = off + 16 + i * 12
-		let startChar = try CmapReadU32(data, goff, tableEnd)
-		let endChar = try CmapReadU32(data, goff + 4, tableEnd)
-		let startGlyph = try CmapReadU32(data, goff + 8, tableEnd)
+		let startChar = ReadU32At(data, goff)
+		let endChar = ReadU32At(data, goff + 4)
+		let startGlyph = ReadU32At(data, goff + 8)
 		if startChar < 0 || endChar < 0 || startGlyph < 0 || startChar > endChar {
 			return .Err(CmapBad("cmap format 12 invalid group"))
 		}
@@ -68,15 +67,10 @@ fun ValidateCmap12(data: List[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontEr
 		prevEnd = endChar
 		i += 1
 	}
-	.Ok(CmapInfo{
-		offset: off
-		format: 12
-		count: nGroups
-		length: length
-	})
+	.Ok(CmapInfo{ offset: off; count: nGroups; sorted: true })
 }
 
-fun ValidateCmap4(data: List[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontError {
+fun ValidateCmap4(data: Slice[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontError {
 	let fmt = try CmapReadU16(data, off, tableEnd)
 	if fmt != 4 {
 		return .Err(FontError.New(.UnsupportedTable, "font: unsupported cmap subtable format"))
@@ -101,17 +95,21 @@ fun ValidateCmap4(data: List[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontErr
 	let startBase = off + 16 + 2 * segCount
 	let rangeBase = off + 16 + 6 * segCount
 	var prevEnd: I64 = -1
+	var strictlySorted = true
 	var i: I64 = 0
 	for i < segCount {
-		let endCode = try CmapReadU16(data, endBase + 2 * i, tableEnd)
-		let startCode = try CmapReadU16(data, startBase + 2 * i, tableEnd)
+		let endCode = ReadU16At(data, endBase + 2 * i)
+		let startCode = ReadU16At(data, startBase + 2 * i)
 		if startCode > endCode {
 			return .Err(CmapBad("cmap format 4 segment start > end"))
 		}
 		if i > 0 && endCode < prevEnd {
 			return .Err(CmapBad("cmap format 4 segments unsorted"))
 		}
-		let rangeOffset = try CmapReadU16(data, rangeBase + 2 * i, tableEnd)
+		if i > 0 && (endCode <= prevEnd || startCode <= prevEnd) {
+			strictlySorted = false
+		}
+		let rangeOffset = ReadU16At(data, rangeBase + 2 * i)
 		if rangeOffset < 0 {
 			return .Err(CmapBad("cmap format 4 invalid range offset"))
 		}
@@ -125,23 +123,18 @@ fun ValidateCmap4(data: List[U8], off: I64, tableEnd: I64) -> CmapInfo ! FontErr
 		prevEnd = endCode
 		i += 1
 	}
-	.Ok(CmapInfo{
-		offset: off
-		format: 4
-		count: segCount
-		length: length
-	})
+	.Ok(CmapInfo{ offset: off; count: segCount; sorted: strictlySorted })
 }
 
 /// Parses the `cmap` table and returns both supported subtable descriptions.
-fun ParseCmapTables(data: List[U8], cmapStart: I64, cmapLength: I64) -> CmapTables ! FontError {
+fun ParseCmapTables(data: Slice[U8], cmapStart: I64, cmapLength: I64) -> CmapTables ! FontError {
 	if cmapStart < 0 || cmapLength < 0 || cmapStart > data.Len() || cmapLength > data.Len() - cmapStart {
 		return .Err(FontError.New(.Truncated, "font: cmap table out of bounds"))
 	}
 	let tableEnd = cmapStart + cmapLength
 	if cmapLength < 4 { return .Err(CmapBad("cmap header truncated")) }
-	_ = try CmapReadU16(data, cmapStart, tableEnd)
-	let numTables = try CmapReadU16(data, cmapStart + 2, tableEnd)
+	_ = ReadU16At(data, cmapStart)
+	let numTables = ReadU16At(data, cmapStart + 2)
 	if numTables < 0 || numTables > (cmapLength - 4) / 8 {
 		return .Err(CmapBad("cmap encoding record count out of bounds"))
 	}
@@ -152,9 +145,9 @@ fun ParseCmapTables(data: List[U8], cmapStart: I64, cmapLength: I64) -> CmapTabl
 	var i: I64 = 0
 	for i < numTables {
 		let ro = cmapStart + 4 + i * 8
-		let platform = try CmapReadU16(data, ro, tableEnd)
-		let encoding = try CmapReadU16(data, ro + 2, tableEnd)
-		let relOff = try CmapReadU32(data, ro + 4, tableEnd)
+		let platform = ReadU16At(data, ro)
+		let encoding = ReadU16At(data, ro + 2)
+		let relOff = ReadU32At(data, ro + 4)
 		let is12 = platform == 3 && encoding == 10
 		let is4 = platform == 3 && (encoding == 1 || encoding == 0)
 		if is12 || is4 {
@@ -165,7 +158,7 @@ fun ParseCmapTables(data: List[U8], cmapStart: I64, cmapLength: I64) -> CmapTabl
 				}
 				return .Err(CmapBad("cmap subtable offset out of bounds"))
 			}
-			let fmt = try CmapReadU16(data, subOff, tableEnd)
+			let fmt = ReadU16At(data, subOff)
 			if is12 && fmt == 12 {
 				if cand12Off < 0 {
 					cand12Off = subOff
@@ -185,12 +178,7 @@ fun ParseCmapTables(data: List[U8], cmapStart: I64, cmapLength: I64) -> CmapTabl
 		i += 1
 	}
 
-	let dummy = CmapInfo{
-		offset: 0
-		format: 0
-		count: 0
-		length: 0
-	}
+	let dummy = CmapInfo{ offset: 0; count: 0; sorted: false }
 	var has4 = false
 	var info4 = dummy
 	var has12 = false
@@ -216,7 +204,8 @@ fun ParseCmapTables(data: List[U8], cmapStart: I64, cmapLength: I64) -> CmapTabl
 }
 
 /// Maps a codepoint through a format 12 subtable (binary search over sorted groups).
-fun LookupCmap12(data: List[U8], info: CmapInfo, cp: U32) -> U32 {
+@NoGC
+fun LookupCmap12(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 	let cp64 = cp as I64
 	var lo: I64 = 0
 	var hi: I64 = info.count - 1
@@ -225,13 +214,14 @@ fun LookupCmap12(data: List[U8], info: CmapInfo, cp: U32) -> U32 {
 		let goff = info.offset + 16 + mid * 12
 		let startChar = PeekU32(data, goff)
 		let endChar = PeekU32(data, goff + 4)
-		let startGlyph = PeekU32(data, goff + 8)
-		if startChar < 0 || endChar < 0 || startGlyph < 0 { return 0u32 }
+		if startChar < 0 || endChar < 0 { return 0u32 }
 		if cp64 < startChar {
 			hi = mid - 1
 		} else if cp64 > endChar {
 			lo = mid + 1
 		} else {
+			let startGlyph = PeekU32(data, goff + 8)
+			if startGlyph < 0 { return 0u32 }
 			let gid = startGlyph + (cp64 - startChar)
 			if gid < 0 || gid > 0xFFFFFFFF { return 0u32 }
 			return gid as U32
@@ -241,7 +231,8 @@ fun LookupCmap12(data: List[U8], info: CmapInfo, cp: U32) -> U32 {
 }
 
 /// Maps a codepoint through a format 4 subtable (BMP only).
-fun LookupCmap4(data: List[U8], info: CmapInfo, cp: U32) -> U32 {
+@NoGC
+fun LookupCmap4(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 	let cp64 = cp as I64
 	if cp64 < 0 || cp64 > 0xFFFF { return 0u32 }
 	let segCount = info.count
@@ -250,6 +241,32 @@ fun LookupCmap4(data: List[U8], info: CmapInfo, cp: U32) -> U32 {
 	let deltaBase = info.offset + 16 + 4 * segCount
 	let rangeBase = info.offset + 16 + 6 * segCount
 	var i: I64 = 0
+	if info.sorted {
+		// Lower-bound search for the first segment with endCode >= cp.
+		var lo: I64 = 0
+		var hi: I64 = segCount
+		for lo < hi {
+			let mid = (lo + hi) / 2
+			let endCode = PeekU16(data, endBase + 2 * mid)
+			if endCode < 0 { return 0u32 }
+			if endCode < cp64 {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo >= segCount { return 0u32 }
+		i = lo
+		let startCode = PeekU16(data, startBase + 2 * i)
+		if startCode < 0 || startCode > cp64 { return 0u32 }
+		let delta = PeekI16(data, deltaBase + 2 * i)
+		let rangeOffset = PeekU16(data, rangeBase + 2 * i)
+		if rangeOffset == 0 { return (cp64 + delta & 0xFFFF) as U32 }
+		let addr = rangeBase + 2 * i + rangeOffset + 2 * (cp64 - startCode)
+		let gid = PeekU16(data, addr)
+		if gid <= 0 { return 0u32 }
+		return (gid + delta & 0xFFFF) as U32
+	}
 	for i < segCount {
 		let endCode = PeekU16(data, endBase + 2 * i)
 		if endCode < 0 { return 0u32 }
@@ -272,7 +289,8 @@ fun LookupCmap4(data: List[U8], info: CmapInfo, cp: U32) -> U32 {
 }
 
 /// Resolves a codepoint: format 12 first (if present), then format 4, else 0 (`.notdef`).
-fun LookupGlyphId(data: List[U8], tables: CmapTables, codepoint: U32) -> U32 {
+@NoGC
+fun LookupGlyphId(data: Slice[U8], tables: CmapTables, codepoint: U32) -> U32 {
 	if tables.has12 {
 		let g = LookupCmap12(data, tables.cmap12, codepoint)
 		if g != 0u32 { return g }

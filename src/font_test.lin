@@ -6,17 +6,10 @@ import std.testing
 // --- Shared test helpers ---
 
 fun T_LoadBytes(path: String) -> List[U8] {
-	let text = match fs.ReadText(path) {
+	match fs.ReadBytes(path) {
 		.Ok(v) => v
-		.Err(_) => ""
+		.Err(_) => []
 	}
-	let out: List[U8] = []
-	var i: I64 = 0
-	for i < text.Len() {
-		out.Push(text.ByteAt(i))
-		i += 1
-	}
-	out
 }
 
 fun T_LoadTestFont(t: ^testing.Test) -> List[U8] {
@@ -1021,6 +1014,44 @@ fun TestFontParseRejects(t: ^testing.Test) {
 	let malformed = T_LoadBytes("testdata/malformed.ttf")
 	t.Assert(malformed.Len() > 0, "testdata/malformed.ttf missing")
 	T_AssertParseErr(t, malformed, opts, .Truncated, "malformed sample")
+}
+
+@Test
+fun TestFontOptionsDefaultsBackwardCompat(t: ^testing.Test) {
+	let defaults = FontOptions{}
+	t.Equal(defaults.unitsPerEmHint, 0)
+	t.Equal(defaults.maxGlyphBitmapPx, 512)
+	let explicit = FontOptions{ unitsPerEmHint: 1000; maxGlyphBitmapPx: 256 }
+	t.Equal(explicit.unitsPerEmHint, 1000)
+	t.Equal(explicit.maxGlyphBitmapPx, 256)
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, explicit) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Parse with explicit FontOptions failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(font.UnitsPerEm(), 1000)
+}
+
+@Test
+fun TestSyntheticCmap4BoundaryLookup(t: ^testing.Test) {
+	let synth = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(10, 10, 50, 50)])
+	let sf = match Font.Parse(synth, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("synthetic Parse failed: " + e.ToString())
+			return
+		}
+	}
+	// Segment is exactly ['A'..'A'] plus the 0xFFFF sentinel: exercise binary-search
+	// boundaries for below/at/above a segment, unmapped gaps, and non-BMP code points.
+	t.Equal(sf.GlyphId(64u32), 0u32)
+	t.Equal(sf.GlyphId(65u32), 1u32)
+	t.Equal(sf.GlyphId(66u32), 0u32)
+	t.Equal(sf.GlyphId(0xFFFFu32), 0u32)
+	t.Equal(sf.GlyphId(0x10000u32), 0u32)
 }
 
 @Test

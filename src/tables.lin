@@ -1,15 +1,17 @@
 //! Big-endian sfnt table directory and `head` / `hhea` / `hmtx` / `maxp` / `name` readers.
 
-/// Local big-endian reader (zero-dependency equivalent of `bytes.ReadU16Be`/`ReadU32Be`).
-fun ReadU16Be(data: List[U8], offset: I64) -> I64 ! FontError {
+import core.bits
+
+/// Reads an unsigned 16-bit big-endian integer from a zero-copy slice.
+fun ReadU16Be(data: Slice[U8], offset: I64) -> I64 ! FontError {
 	if offset < 0 || offset + 2 > data.Len() {
 		return .Err(FontError.New(.Truncated, "font: read U16 out of bounds"))
 	}
 	.Ok(data[offset] as I64 << 8 | data[offset + 1] as I64)
 }
 
-/// Reads an unsigned 16-bit big-endian integer.
-fun ReadU32Be(data: List[U8], offset: I64) -> I64 ! FontError {
+/// Reads an unsigned 32-bit big-endian integer from a zero-copy slice.
+fun ReadU32Be(data: Slice[U8], offset: I64) -> I64 ! FontError {
 	if offset < 0 || offset + 4 > data.Len() {
 		return .Err(FontError.New(.Truncated, "font: read U32 out of bounds"))
 	}
@@ -17,34 +19,54 @@ fun ReadU32Be(data: List[U8], offset: I64) -> I64 ! FontError {
 }
 
 /// Reads a signed 16-bit big-endian integer sign-extended to `I64`.
-fun ReadBeI16(data: List[U8], offset: I64) -> I64 ! FontError {
+fun ReadBeI16(data: Slice[U8], offset: I64) -> I64 ! FontError {
 	let v = try ReadU16Be(data, offset)
 	if v >= 0x8000 { return .Ok(v - 0x10000) }
 	.Ok(v)
 }
 
 /// Reads a signed F2Dot14 fixed-point value.
-fun ReadF2Dot14(data: List[U8], offset: I64) -> F64 ! FontError {
+fun ReadF2Dot14(data: Slice[U8], offset: I64) -> F64 ! FontError {
 	let v = try ReadBeI16(data, offset)
 	.Ok(v as F64 / 16384.0)
 }
 
 /// Returns a bounds-checked unsigned 16-bit big-endian read without an error channel.
 /// Returns `-1` when out of bounds.
-fun PeekU16(data: List[U8], offset: I64) -> I64 {
+@NoGC
+@Inline
+fun PeekU16(data: Slice[U8], offset: I64) -> I64 {
 	if offset < 0 || offset + 2 > data.Len() { return -1 }
 	data[offset] as I64 << 8 | data[offset + 1] as I64
 }
 
 /// Returns a bounds-checked unsigned 32-bit big-endian read without an error channel.
 /// Returns `-1` when out of bounds.
-fun PeekU32(data: List[U8], offset: I64) -> I64 {
+@NoGC
+@Inline
+fun PeekU32(data: Slice[U8], offset: I64) -> I64 {
 	if offset < 0 || offset + 4 > data.Len() { return -1 }
 	data[offset] as I64 << 24 | data[offset + 1] as I64 << 16 | data[offset + 2] as I64 << 8 | data[offset + 3] as I64
 }
 
+/// Unchecked big-endian 16-bit read (callers validate the range first).
+@NoGC
+@Inline
+fun ReadU16At(data: Slice[U8], offset: I64) -> I64 {
+	data[offset] as I64 << 8 | data[offset + 1] as I64
+}
+
+/// Unchecked big-endian 32-bit read (callers validate the range first).
+@NoGC
+@Inline
+fun ReadU32At(data: Slice[U8], offset: I64) -> I64 {
+	data[offset] as I64 << 24 | data[offset + 1] as I64 << 16 | data[offset + 2] as I64 << 8 | data[offset + 3] as I64
+}
+
 /// Returns a bounds-checked signed 16-bit big-endian read, or `0` when out of bounds.
-fun PeekI16(data: List[U8], offset: I64) -> I64 {
+@NoGC
+@Inline
+fun PeekI16(data: Slice[U8], offset: I64) -> I64 {
 	let v = PeekU16(data, offset)
 	if v < 0 { return 0 }
 	if v >= 0x8000 {
@@ -54,14 +76,15 @@ fun PeekI16(data: List[U8], offset: I64) -> I64 {
 	}
 }
 
-const TAG_HEAD: I64 = 0x68656164
-const TAG_HHEA: I64 = 0x68686561
-const TAG_HMTX: I64 = 0x686d7478
-const TAG_MAXP: I64 = 0x6d617870
-const TAG_CMAP: I64 = 0x636d6170
-const TAG_LOCA: I64 = 0x6c6f6361
-const TAG_GLYF: I64 = 0x676c7966
-const TAG_NAME: I64 = 0x6e616d65
+/// `.rodata` sfnt table tags (zero heap allocation, compared as 4-byte slices).
+const TAG_HEAD: Slice[U8] = b"head"
+const TAG_HHEA: Slice[U8] = b"hhea"
+const TAG_HMTX: Slice[U8] = b"hmtx"
+const TAG_MAXP: Slice[U8] = b"maxp"
+const TAG_CMAP: Slice[U8] = b"cmap"
+const TAG_LOCA: Slice[U8] = b"loca"
+const TAG_GLYF: Slice[U8] = b"glyf"
+const TAG_NAME: Slice[U8] = b"name"
 
 /// A single sfnt table record (`offset`/`length` relative to file start). `offset == -1` means absent.
 struct TableRecord {
@@ -90,12 +113,12 @@ fun HasRecord(rec: TableRecord) -> Bool {
 }
 
 /// Reads and bounds-validates the sfnt table directory.
-fun ParseTableDirectory(data: List[U8]) -> FontTables ! FontError {
+fun ParseTableDirectory(data: Slice[U8]) -> FontTables ! FontError {
 	if data.Len() < 12 {
 		return .Err(FontError.New(.Truncated, "font: data shorter than sfnt header"))
 	}
-	let magic = try ReadU32Be(data, 0)
-	if magic != 0x00010000 && magic != 0x74727565 {
+	let magic = data[0..4]
+	if magic != b"\x00\x01\x00\x00" && magic != b"true" {
 		return .Err(FontError.New(.BadMagic, "font: unsupported sfnt magic"))
 	}
 	let numTables = try ReadU16Be(data, 4)
@@ -115,7 +138,7 @@ fun ParseTableDirectory(data: List[U8]) -> FontTables ! FontError {
 	var i: I64 = 0
 	for i < numTables {
 		let recOff = 12 + i * 16
-		let tag = try ReadU32Be(data, recOff)
+		let tag = data[recOff..recOff + 4]
 		let off = try ReadU32Be(data, recOff + 8)
 		let len = try ReadU32Be(data, recOff + 12)
 		if off < 0 || len < 0 || off > data.Len() || len > data.Len() - off {
@@ -158,7 +181,7 @@ struct ParsedHead {
 	indexToLocFormat: I64
 }
 
-fun ParseHead(data: List[U8], rec: TableRecord) -> ParsedHead ! FontError {
+fun ParseHead(data: Slice[U8], rec: TableRecord) -> ParsedHead ! FontError {
 	if rec.length < 54 {
 		return .Err(FontError.New(.Truncated, "font: head table truncated"))
 	}
@@ -180,7 +203,7 @@ struct ParsedHhea {
 	numberOfHMetrics: I64
 }
 
-fun ParseHhea(data: List[U8], rec: TableRecord) -> ParsedHhea ! FontError {
+fun ParseHhea(data: Slice[U8], rec: TableRecord) -> ParsedHhea ! FontError {
 	if rec.length < 36 {
 		return .Err(FontError.New(.Truncated, "font: hhea table truncated"))
 	}
@@ -203,7 +226,7 @@ struct ParsedMaxp {
 	numGlyphs: I64
 }
 
-fun ParseMaxp(data: List[U8], rec: TableRecord) -> ParsedMaxp ! FontError {
+fun ParseMaxp(data: Slice[U8], rec: TableRecord) -> ParsedMaxp ! FontError {
 	if rec.length < 6 {
 		return .Err(FontError.New(.Truncated, "font: maxp table truncated"))
 	}
@@ -215,7 +238,7 @@ fun ParseMaxp(data: List[U8], rec: TableRecord) -> ParsedMaxp ! FontError {
 }
 
 /// Validates `hmtx` has enough data for the full horizontal metrics array.
-fun ValidateHmtx(data: List[U8], rec: TableRecord, numberOfHMetrics: I64, numGlyphs: I64) -> Unit ! FontError {
+fun ValidateHmtx(data: Slice[U8], rec: TableRecord, numberOfHMetrics: I64, numGlyphs: I64) -> Unit ! FontError {
 	if numberOfHMetrics < 1 || numberOfHMetrics > numGlyphs {
 		return .Err(FontError.New(.BadGlyf, "font: invalid numberOfHMetrics"))
 	}
@@ -230,20 +253,32 @@ fun ValidateHmtx(data: List[U8], rec: TableRecord, numberOfHMetrics: I64, numGly
 }
 
 /// Reads `hmtx` metrics for a validated glyph id.
-fun ReadHmtxMetrics(data: List[U8], hmtxOffset: I64, numberOfHMetrics: I64, glyphId: I64) -> GlyphMetrics ! FontError {
+@Inline
+fun ReadHmtxMetrics(data: Slice[U8], hmtxOffset: I64, numberOfHMetrics: I64, glyphId: I64) -> GlyphMetrics ! FontError {
 	if glyphId < numberOfHMetrics {
-		let adv = try ReadU16Be(data, hmtxOffset + glyphId * 4)
-		let lsb = try ReadBeI16(data, hmtxOffset + glyphId * 4 + 2)
+		let base = hmtxOffset + glyphId * 4
+		if base < 0 || base + 4 > data.Len() {
+			return .Err(FontError.New(.Truncated, "font: read U16 out of bounds"))
+		}
+		let adv = ReadU16At(data, base)
+		let rawLsb = ReadU16At(data, base + 2)
+		let lsb = if rawLsb >= 0x8000 { rawLsb - 0x10000 } else { rawLsb }
 		return .Ok(GlyphMetrics{ advanceWidth: adv; leftSideBearing: lsb })
 	}
-	let adv = try ReadU16Be(data, hmtxOffset + (numberOfHMetrics - 1) * 4)
-	let lsb = try ReadBeI16(data, hmtxOffset + numberOfHMetrics * 4 + (glyphId - numberOfHMetrics) * 2)
+	let advBase = hmtxOffset + (numberOfHMetrics - 1) * 4
+	let lsbBase = hmtxOffset + numberOfHMetrics * 4 + (glyphId - numberOfHMetrics) * 2
+	if advBase < 0 || advBase + 2 > data.Len() || lsbBase < 0 || lsbBase + 2 > data.Len() {
+		return .Err(FontError.New(.Truncated, "font: read U16 out of bounds"))
+	}
+	let adv = ReadU16At(data, advBase)
+	let rawLsb = ReadU16At(data, lsbBase)
+	let lsb = if rawLsb >= 0x8000 { rawLsb - 0x10000 } else { rawLsb }
 	.Ok(GlyphMetrics{ advanceWidth: adv; leftSideBearing: lsb })
 }
 
 // --- `name` table (optional; UTF-16BE nameID 1/2, best-effort) ---
 
-fun NameReadU16(data: List[U8], off: I64, tableStart: I64, tableEnd: I64) -> I64 {
+fun NameReadU16(data: Slice[U8], off: I64, tableStart: I64, tableEnd: I64) -> I64 {
 	if off < tableStart || off + 2 > tableEnd || off < 0 || off + 2 > data.Len() {
 		return -1
 	}
@@ -272,7 +307,7 @@ fun AppendUtf8Codepoint(var sb: StringBuilder, cp: I64) {
 	}
 }
 
-fun DecodeUtf16Be(data: List[U8], start: I64, byteLen: I64) -> String {
+fun DecodeUtf16Be(data: Slice[U8], start: I64, byteLen: I64) -> String {
 	var sb = StringBuilder.New()
 	var i: I64 = 0
 	for i + 1 < byteLen {
@@ -300,7 +335,7 @@ fun DecodeUtf16Be(data: List[U8], start: I64, byteLen: I64) -> String {
 }
 
 /// Parses `name` best-effort and returns `(familyName(nameID 1), styleName(nameID 2))`.
-fun ParseNameTable(data: List[U8], rec: TableRecord) -> struct(String, String) {
+fun ParseNameTable(data: Slice[U8], rec: TableRecord) -> struct(String, String) {
 	if !HasRecord(rec) || rec.length < 6 || rec.offset < 0 || rec.offset + rec.length > data.Len() {
 		return .("", "")
 	}
