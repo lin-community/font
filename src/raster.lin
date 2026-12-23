@@ -33,7 +33,7 @@ fun RoundToI64(v: F64) -> I64 {
 }
 
 /// `.rodata` lookup table for `round(hits * 255 / 16)` (`hits` in `0..=16`).
-const COVERAGE_TABLE: Array[U8, 17] = [0u8, 16u8, 32u8, 48u8, 64u8, 80u8, 96u8, 112u8, 128u8, 143u8, 159u8, 175u8, 191u8, 207u8, 223u8, 239u8, 255u8]
+const COVERAGE_TABLE: Slice[U8] = [0u8, 16u8, 32u8, 48u8, 64u8, 80u8, 96u8, 112u8, 128u8, 143u8, 159u8, 175u8, 191u8, 207u8, 223u8, 239u8, 255u8]
 
 @NoGC
 fun CoverageFromHits(hits: I64) -> U8 {
