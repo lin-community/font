@@ -1,0 +1,28 @@
+import font
+import std.fs
+
+pub fun Main() -> I64 {
+	let data = match fs.ReadBytes("testdata/NotoSans-Regular.ttf") {
+		.Ok(bytes) => bytes
+		.Err(e) => {
+			Println("read error: " + e.ToString())
+			return 1
+		}
+	}
+	let f = match font.Font.Parse(data, font.FontOptions{}) {
+		.Ok(v) => v
+		.Err(e) => {
+			Println("parse error: " + e.ToString())
+			return 1
+		}
+	}
+	let bm = match f.RasterizeCodepoint('A' as U32, 24.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			Println("raster error: " + e.ToString())
+			return 1
+		}
+	}
+	Println("family=" + f.FamilyName() + " size=" + bm.width.ToString() + "x" + bm.height.ToString())
+	0
+}

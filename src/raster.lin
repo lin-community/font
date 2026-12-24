@@ -87,6 +87,7 @@ fun InsertIntersection(xs: List[RasterIntersection], x: F64, dir: I64) {
 fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I64, width: I64, height: I64) -> List[U8] {
 	let total = width * height
 	let coverage: List[U8] = List[U8].WithCapacity(total)
+	// SAFETY: capacity == total; every byte in [0, total) is written before returning coverage.
 	unsafe {
 		coverage.SetLen(total)
 	}
@@ -134,6 +135,7 @@ fun RasterFillCoverage(contours: List[List[struct(F64, F64)]], left: I64, top: I
 	let xs: List[RasterIntersection] = List[RasterIntersection].WithCapacity(edges.Len())
 	let intervals: List[RasterInterval] = List[RasterInterval].WithCapacity(intervalCap)
 	let rowHits: List[I64] = List[I64].WithCapacity(width)
+	// SAFETY: capacity == width; every slot [0, width) is zeroed at the start of each row loop.
 	unsafe {
 		rowHits.SetLen(width)
 	}
