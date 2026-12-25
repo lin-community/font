@@ -105,3 +105,90 @@ fun BenchRasterizeCodepointG48(b: ^testing.Bench) {
 		}
 	})
 }
+
+struct RasterBenchState {
+	ws: RasterWorkspace
+	out: List[U8]
+}
+
+@Bench
+fun BenchRasterizeGlyphIntoA32(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	let gid = f.GlyphId('A' as U32)
+	let st = box RasterBenchState{ ws: RasterWorkspace.WithCapacity(128, 64); out: [] }
+	// Warm up output buffer before timing steady-state reuse.
+	_ = f.RasterizeGlyphInto(gid, 32.0, var st.ws, var st.out)
+	b.SetBytes(0)
+	b.Iter(() => {
+		match f.RasterizeGlyphInto(gid, 32.0, var st.ws, var st.out) {
+			.Ok(bm) => b.Keep(st.out.Len() + bm.advancePx)
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchRasterizeGlyphIntoG48(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	let gid = f.GlyphId('g' as U32)
+	let st = box RasterBenchState{ ws: RasterWorkspace.WithCapacity(256, 96); out: [] }
+	_ = f.RasterizeGlyphInto(gid, 48.0, var st.ws, var st.out)
+	b.SetBytes(0)
+	b.Iter(() => {
+		match f.RasterizeGlyphInto(gid, 48.0, var st.ws, var st.out) {
+			.Ok(bm) => b.Keep(st.out.Len() + bm.advancePx)
+			.Err(_) => b.Keep(0)
+		}
+	})
+}
+
+@Bench
+fun BenchRasterizeAsciiRun24(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	let st = box RasterBenchState{ ws: RasterWorkspace.WithCapacity(256, 64); out: [] }
+	var cp: U32 = 32u32
+	for cp < 127u32 {
+		_ = f.RasterizeGlyphInto(f.GlyphId(cp), 24.0, var st.ws, var st.out)
+		cp += 1u32
+	}
+	b.SetBytes(95)
+	b.Iter(() => {
+		var sum: I64 = 0
+		var c: U32 = 32u32
+		for c < 127u32 {
+			match f.RasterizeGlyphInto(f.GlyphId(c), 24.0, var st.ws, var st.out) {
+				.Ok(bm) => {
+					sum += st.out.Len() + bm.advancePx
+				}
+				.Err(_) => {}
+			}
+			c += 1u32
+		}
+		b.Keep(sum)
+	})
+}
+
+@Bench
+fun BenchRasterizeGlyphIntoComplex64(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	let gids: List[U32] = [
+		f.GlyphId('@' as U32), f.GlyphId('%' as U32), f.GlyphId('&' as U32), f.GlyphId(0x00E9u32)
+	]
+	let st = box RasterBenchState{ ws: RasterWorkspace.WithCapacity(512, 128); out: [] }
+	for gid in gids {
+		_ = f.RasterizeGlyphInto(gid, 64.0, var st.ws, var st.out)
+	}
+	b.SetBytes(0)
+	b.Iter(() => {
+		var sum: I64 = 0
+		for gid in gids {
+			match f.RasterizeGlyphInto(gid, 64.0, var st.ws, var st.out) {
+				.Ok(bm) => {
+					sum += st.out.Len() + bm.advancePx
+				}
+				.Err(_) => {}
+			}
+		}
+		b.Keep(sum)
+	})
+}

@@ -39,7 +39,9 @@ def FontError {
 
 	/// Returns the diagnostic message (or the kind name when the message is empty).
 	pub fun ToString(self) -> String {
-		if self.message.Len() > 0 { return self.message }
+		if self.message.Len() > 0 {
+			return self.message
+		}
 		match self.kind {
 			.BadMagic => "BadMagic"
 			.UnsupportedTable => "UnsupportedTable"

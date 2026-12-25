@@ -165,9 +165,23 @@ def Font {
 		})
 	}
 
-	/// Rasterizes `glyphId` at `emPx` pixels per em with scanline nonzero winding fill and
-	/// 4x4 subpixel coverage. Empty glyphs produce `0x0` bitmaps but keep their scaled advance.
-	pub fun Rasterize(self, glyphId: U32, emPx: F64) -> GlyphBitmap ! FontError {
+	/// Rasterizes `glyphId` at `emPx` into caller-provided `out` coverage buffer (cleared & refilled)
+	/// while reusing all intermediate scratch lists inside `ws`.
+	///
+	/// On success, `out` contains `width * height` row-major coverage bytes (`0..=255`) and the
+	/// returned `GlyphBitmap` carries `width`/`height`/`left`/`top`/`advancePx` with `coverage`
+	/// intentionally empty (`[]`) to avoid copying. Callers read pixel bytes directly from `out`
+	/// (or call `Rasterize` if an owned `GlyphBitmap.coverage` is desired). Steady-state calls after
+	/// warm-up perform `0` heap allocations for scratch buffers (`ws`) and `out`.
+	/// On error or empty glyphs, `out` is cleared.
+	pub fun RasterizeGlyphInto(
+		self,
+		glyphId: U32,
+		emPx: F64,
+		var ws: RasterWorkspace,
+		var out: List[U8]
+	) -> GlyphBitmap ! FontError {
+		out.Clear()
 		if emPx != emPx || emPx <= 0.0 {
 			return .Err(FontError.New(.InvalidConfig, "font: emPx must be a positive finite number"))
 		}
@@ -211,15 +225,31 @@ def Font {
 		if width > self.maxBitmapPx || height > self.maxBitmapPx {
 			return .Err(FontError.New(.TooLarge, "font: glyph bitmap exceeds maxGlyphBitmapPx"))
 		}
-		let contours = FlattenRawContours(raw.contours, scale, RASTER_FLATTEN_TOLERANCE)
-		let coverage = RasterFillCoverage(contours, left, top, width, height)
+		FlattenRawContoursInto(raw.contours, scale, RASTER_FLATTEN_TOLERANCE, ws.flatPts, ws.contourLens)
+		RasterFillCoverageInto(var ws, left, top, width, height, var out)
 		.Ok(GlyphBitmap{
 			width: width
 			height: height
 			left: left
 			top: top
 			advancePx: advancePx
-			coverage: coverage
+			coverage: []
+		})
+	}
+
+	/// Rasterizes `glyphId` at `emPx` pixels per em with scanline nonzero winding fill and
+	/// 4x4 subpixel coverage. Empty glyphs produce `0x0` bitmaps but keep their scaled advance.
+	pub fun Rasterize(self, glyphId: U32, emPx: F64) -> GlyphBitmap ! FontError {
+		var ws = RasterWorkspace.New()
+		var out: List[U8] = []
+		let bm = try self.RasterizeGlyphInto(glyphId, emPx, var ws, var out)
+		.Ok(GlyphBitmap{
+			width: bm.width
+			height: bm.height
+			left: bm.left
+			top: bm.top
+			advancePx: bm.advancePx
+			coverage: out
 		})
 	}
 

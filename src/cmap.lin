@@ -132,7 +132,9 @@ fun ParseCmapTables(data: Slice[U8], cmapStart: I64, cmapLength: I64) -> CmapTab
 		return .Err(FontError.New(.Truncated, "font: cmap table out of bounds"))
 	}
 	let tableEnd = cmapStart + cmapLength
-	if cmapLength < 4 { return .Err(CmapBad("cmap header truncated")) }
+	if cmapLength < 4 {
+		return .Err(CmapBad("cmap header truncated"))
+	}
 	_ = ReadU16At(data, cmapStart)
 	let numTables = ReadU16At(data, cmapStart + 2)
 	if numTables < 0 || numTables > (cmapLength - 4) / 8 {
@@ -187,7 +189,11 @@ fun ParseCmapTables(data: Slice[U8], cmapStart: I64, cmapLength: I64) -> CmapTab
 		info12 = try ValidateCmap12(data, cand12Off, tableEnd)
 		has12 = true
 	}
-	let chosen4 = if cand4Enc1Off >= 0 { cand4Enc1Off } else { cand4Enc0Off }
+	let chosen4 = if cand4Enc1Off >= 0 {
+		cand4Enc1Off
+	} else {
+		cand4Enc0Off
+	}
 	if chosen4 >= 0 {
 		info4 = try ValidateCmap4(data, chosen4, tableEnd)
 		has4 = true
@@ -214,16 +220,22 @@ fun LookupCmap12(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 		let goff = info.offset + 16 + mid * 12
 		let startChar = PeekU32(data, goff)
 		let endChar = PeekU32(data, goff + 4)
-		if startChar < 0 || endChar < 0 { return 0u32 }
+		if startChar < 0 || endChar < 0 {
+			return 0u32
+		}
 		if cp64 < startChar {
 			hi = mid - 1
 		} else if cp64 > endChar {
 			lo = mid + 1
 		} else {
 			let startGlyph = PeekU32(data, goff + 8)
-			if startGlyph < 0 { return 0u32 }
+			if startGlyph < 0 {
+				return 0u32
+			}
 			let gid = startGlyph + (cp64 - startChar)
-			if gid < 0 || gid > 0xFFFFFFFF { return 0u32 }
+			if gid < 0 || gid > 0xFFFFFFFF {
+				return 0u32
+			}
 			return gid as U32
 		}
 	}
@@ -234,7 +246,9 @@ fun LookupCmap12(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 @NoGC
 fun LookupCmap4(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 	let cp64 = cp as I64
-	if cp64 < 0 || cp64 > 0xFFFF { return 0u32 }
+	if cp64 < 0 || cp64 > 0xFFFF {
+		return 0u32
+	}
 	let segCount = info.count
 	let endBase = info.offset + 14
 	let startBase = info.offset + 16 + 2 * segCount
@@ -248,38 +262,56 @@ fun LookupCmap4(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 		for lo < hi {
 			let mid = (lo + hi) / 2
 			let endCode = PeekU16(data, endBase + 2 * mid)
-			if endCode < 0 { return 0u32 }
+			if endCode < 0 {
+				return 0u32
+			}
 			if endCode < cp64 {
 				lo = mid + 1
 			} else {
 				hi = mid
 			}
 		}
-		if lo >= segCount { return 0u32 }
+		if lo >= segCount {
+			return 0u32
+		}
 		i = lo
 		let startCode = PeekU16(data, startBase + 2 * i)
-		if startCode < 0 || startCode > cp64 { return 0u32 }
+		if startCode < 0 || startCode > cp64 {
+			return 0u32
+		}
 		let delta = PeekI16(data, deltaBase + 2 * i)
 		let rangeOffset = PeekU16(data, rangeBase + 2 * i)
-		if rangeOffset == 0 { return (cp64 + delta & 0xFFFF) as U32 }
+		if rangeOffset == 0 {
+			return (cp64 + delta & 0xFFFF) as U32
+		}
 		let addr = rangeBase + 2 * i + rangeOffset + 2 * (cp64 - startCode)
 		let gid = PeekU16(data, addr)
-		if gid <= 0 { return 0u32 }
+		if gid <= 0 {
+			return 0u32
+		}
 		return (gid + delta & 0xFFFF) as U32
 	}
 	for i < segCount {
 		let endCode = PeekU16(data, endBase + 2 * i)
-		if endCode < 0 { return 0u32 }
+		if endCode < 0 {
+			return 0u32
+		}
 		if endCode >= cp64 {
 			let startCode = PeekU16(data, startBase + 2 * i)
-			if startCode < 0 { return 0u32 }
+			if startCode < 0 {
+				return 0u32
+			}
 			if startCode <= cp64 {
 				let delta = PeekI16(data, deltaBase + 2 * i)
 				let rangeOffset = PeekU16(data, rangeBase + 2 * i)
-				if rangeOffset == 0 { return (cp64 + delta & 0xFFFF) as U32 }
+				if rangeOffset == 0 {
+					return (cp64 + delta & 0xFFFF) as U32
+				}
 				let addr = rangeBase + 2 * i + rangeOffset + 2 * (cp64 - startCode)
 				let gid = PeekU16(data, addr)
-				if gid <= 0 { return 0u32 }
+				if gid <= 0 {
+					return 0u32
+				}
 				return (gid + delta & 0xFFFF) as U32
 			}
 		}
@@ -293,11 +325,15 @@ fun LookupCmap4(data: Slice[U8], info: CmapInfo, cp: U32) -> U32 {
 fun LookupGlyphId(data: Slice[U8], tables: CmapTables, codepoint: U32) -> U32 {
 	if tables.has12 {
 		let g = LookupCmap12(data, tables.cmap12, codepoint)
-		if g != 0u32 { return g }
+		if g != 0u32 {
+			return g
+		}
 	}
 	if tables.has4 {
 		let g = LookupCmap4(data, tables.cmap4, codepoint)
-		if g != 0u32 { return g }
+		if g != 0u32 {
+			return g
+		}
 	}
 	0u32
 }

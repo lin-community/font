@@ -115,7 +115,9 @@ fun ReadLocaValue(src: GlyfSource, index: I64) -> I64 ! FontError {
 	if entryOff < 0 || entryOff + entrySize > src.data.Len() {
 		return .Err(FontError.New(.Truncated, "font: loca read out of bounds"))
 	}
-	if src.locFormat == 0 { return .Ok(ReadU16At(src.data, entryOff) * 2) }
+	if src.locFormat == 0 {
+		return .Ok(ReadU16At(src.data, entryOff) * 2)
+	}
 	.Ok(ReadU32At(src.data, entryOff))
 }
 
@@ -135,11 +137,15 @@ fun ReadGlyphRange(src: GlyfSource, glyphId: I64) -> struct(I64, I64) ! FontErro
 }
 
 fun FindRawPoint(contours: List[List[GlyfPoint]], index: I64) -> ?struct(F64, F64) {
-	if index < 0 { return .None }
+	if index < 0 {
+		return .None
+	}
 	var flat: I64 = 0
 	for contour in contours {
 		for pt in contour {
-			if flat == index { return .Some(.(pt.x, pt.y)) }
+			if flat == index {
+				return .Some(.(pt.x, pt.y))
+			}
 			flat += 1
 		}
 	}
@@ -147,7 +153,16 @@ fun FindRawPoint(contours: List[List[GlyfPoint]], index: I64) -> ?struct(F64, F6
 }
 
 /// Parses an uncompressed simple glyph record (numberOfContours >= 0).
-fun ParseSimpleGlyph(data: Slice[U8], start: I64, length: I64, numContours: I64, xMin: I64, yMin: I64, xMax: I64, yMax: I64) -> RawGlyph ! FontError {
+fun ParseSimpleGlyph(
+	data: Slice[U8],
+	start: I64,
+	length: I64,
+	numContours: I64,
+	xMin: I64,
+	yMin: I64,
+	xMax: I64,
+	yMax: I64
+) -> RawGlyph ! FontError {
 	if numContours <= 0 {
 		return .Ok(RawGlyph{
 			contours: []
@@ -192,7 +207,7 @@ fun ParseSimpleGlyph(data: Slice[U8], start: I64, length: I64, numContours: I64,
 		let f = data[pos] as I64
 		pos += 1
 		flags.Push(f as U8)
-		if f & REPEAT_FLAG != 0 {
+		if (f & REPEAT_FLAG) != 0 {
 			if pos >= end {
 				return .Err(FontError.New(.BadGlyf, "font: glyph repeat count truncated"))
 			}
@@ -214,18 +229,18 @@ fun ParseSimpleGlyph(data: Slice[U8], start: I64, length: I64, numContours: I64,
 	var i: I64 = 0
 	for i < pointCount {
 		let f = flags[i] as I64
-		if f & X_SHORT != 0 {
+		if (f & X_SHORT) != 0 {
 			if pos >= end {
 				return .Err(FontError.New(.BadGlyf, "font: glyph x coordinates truncated"))
 			}
 			let b = data[pos] as I64
 			pos += 1
-			if f & X_SAME_OR_POS != 0 {
+			if (f & X_SAME_OR_POS) != 0 {
 				curX += b
 			} else {
 				curX -= b
 			}
-		} else if f & X_SAME_OR_POS == 0 {
+		} else if (f & X_SAME_OR_POS) == 0 {
 			if pos + 2 > end {
 				return .Err(FontError.New(.BadGlyf, "font: glyph x coordinates truncated"))
 			}
@@ -242,18 +257,18 @@ fun ParseSimpleGlyph(data: Slice[U8], start: I64, length: I64, numContours: I64,
 	i = 0
 	for i < pointCount {
 		let f = flags[i] as I64
-		if f & Y_SHORT != 0 {
+		if (f & Y_SHORT) != 0 {
 			if pos >= end {
 				return .Err(FontError.New(.BadGlyf, "font: glyph y coordinates truncated"))
 			}
 			let b = data[pos] as I64
 			pos += 1
-			if f & Y_SAME_OR_POS != 0 {
+			if (f & Y_SAME_OR_POS) != 0 {
 				curY += b
 			} else {
 				curY -= b
 			}
-		} else if f & Y_SAME_OR_POS == 0 {
+		} else if (f & Y_SAME_OR_POS) == 0 {
 			if pos + 2 > end {
 				return .Err(FontError.New(.BadGlyf, "font: glyph y coordinates truncated"))
 			}
@@ -276,7 +291,7 @@ fun ParseSimpleGlyph(data: Slice[U8], start: I64, length: I64, numContours: I64,
 			contour.Push(GlyfPoint{
 				x: xs[j] as F64
 				y: ys[j] as F64
-				onCurve: flags[j] as I64 & ON_CURVE != 0
+				onCurve: ((flags[j] as I64) & ON_CURVE) != 0
 			})
 			j += 1
 		}
@@ -294,7 +309,18 @@ fun ParseSimpleGlyph(data: Slice[U8], start: I64, length: I64, numContours: I64,
 }
 
 /// Parses and resolves a composite glyph, applying component transforms recursively.
-fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, xMin: I64, yMin: I64, xMax: I64, yMax: I64, depth: I64, state: List[I64]) -> RawGlyph ! FontError {
+fun ParseCompositeGlyph(
+	src: GlyfSource,
+	glyphId: I64,
+	start: I64,
+	length: I64,
+	xMin: I64,
+	yMin: I64,
+	xMax: I64,
+	yMax: I64,
+	depth: I64,
+	state: List[I64]
+) -> RawGlyph ! FontError {
 	let data = src.data
 	let end = start + length
 	let slen = state[STATE_STACK_LEN]
@@ -317,7 +343,7 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 		pos += 4
 		var arg1: I64 = 0
 		var arg2: I64 = 0
-		if flags & COMP_ARG_WORDS != 0 {
+		if (flags & COMP_ARG_WORDS) != 0 {
 			if pos + 4 > end {
 				return .Err(FontError.New(.BadComposite, "font: composite arguments truncated"))
 			}
@@ -338,21 +364,21 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 		var b: F64 = 0.0
 		var c: F64 = 0.0
 		var d: F64 = 1.0
-		if flags & COMP_HAVE_SCALE != 0 {
+		if (flags & COMP_HAVE_SCALE) != 0 {
 			if pos + 2 > end {
 				return .Err(FontError.New(.BadComposite, "font: composite scale truncated"))
 			}
 			a = try ReadF2Dot14(data, pos)
 			d = a
 			pos += 2
-		} else if flags & COMP_HAVE_XY_SCALE != 0 {
+		} else if (flags & COMP_HAVE_XY_SCALE) != 0 {
 			if pos + 4 > end {
 				return .Err(FontError.New(.BadComposite, "font: composite xy scale truncated"))
 			}
 			a = try ReadF2Dot14(data, pos)
 			d = try ReadF2Dot14(data, pos + 2)
 			pos += 4
-		} else if flags & COMP_HAVE_TWO_BY_TWO != 0 {
+		} else if (flags & COMP_HAVE_TWO_BY_TWO) != 0 {
 			if pos + 8 > end {
 				return .Err(FontError.New(.BadComposite, "font: composite 2x2 transform truncated"))
 			}
@@ -367,7 +393,7 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 		}
 		let child = try ResolveGlyph(src, compGid, depth + 1, state)
 		outContours.Reserve(child.contours.Len())
-		if flags & COMP_ARGS_XY != 0 {
+		if (flags & COMP_ARGS_XY) != 0 {
 			let dx = arg1 as F64
 			let dy = arg2 as F64
 			for contour in child.contours {
@@ -429,7 +455,7 @@ fun ParseCompositeGlyph(src: GlyfSource, glyphId: I64, start: I64, length: I64, 
 				}
 			}
 		}
-		more = flags & COMP_MORE != 0
+		more = (flags & COMP_MORE) != 0
 	}
 	state[STATE_STACK_LEN] = state[STATE_STACK_LEN] - 1
 	.Ok(RawGlyph{
@@ -457,7 +483,9 @@ fun ResolveGlyph(src: GlyfSource, glyphId: I64, depth: I64, state: List[I64]) ->
 	let range = try ReadGlyphRange(src, glyphId)
 	let start = range.0
 	let length = range.1
-	if length == 0 { return .Ok(EmptyRawGlyph()) }
+	if length == 0 {
+		return .Ok(EmptyRawGlyph())
+	}
 	if length < 10 {
 		return .Err(FontError.New(.BadGlyf, "font: glyph header truncated"))
 	}

@@ -22,14 +22,14 @@ fun T_Fnv1a64Hex(data: List[U8]) -> String {
 	var h: U64 = 14695981039346656037u64
 	var i: I64 = 0
 	for i < data.Len() {
-		h = (h ^ data[i] as U64) * 1099511628211u64
+		h = (h ^ (data[i] as U64)) * 1099511628211u64
 		i += 1
 	}
 	let hex = "0123456789abcdef"
 	let sb = StringBuilder.New()
 	var shift: I64 = 60
 	for shift >= 0 {
-		let nib = (h >> shift as U64 & 15 as U64) as I64
+		let nib = ((h >> (shift as U64)) & (15 as U64)) as I64
 		sb.AppendByte(hex.ByteAt(nib))
 		shift -= 4
 	}
@@ -84,7 +84,7 @@ struct TableBlob {
 
 fun T_PushU16(dst: List[U8], v: I64) {
 	let u = v & 0xFFFF
-	dst.Push((u >> 8 & 255) as U8)
+	dst.Push(((u >> 8) & 255) as U8)
 	dst.Push((u & 255) as U8)
 }
 
@@ -93,9 +93,9 @@ fun T_PushI16(dst: List[U8], v: I64) {
 }
 
 fun T_PushU32(dst: List[U8], v: I64) {
-	dst.Push((v >> 24 & 255) as U8)
-	dst.Push((v >> 16 & 255) as U8)
-	dst.Push((v >> 8 & 255) as U8)
+	dst.Push(((v >> 24) & 255) as U8)
+	dst.Push(((v >> 16) & 255) as U8)
+	dst.Push(((v >> 8) & 255) as U8)
 	dst.Push((v & 255) as U8)
 }
 
@@ -116,17 +116,17 @@ fun T_PushTag(dst: List[U8], tag: String) {
 }
 
 fun T_ReadU16(data: List[U8], off: I64) -> I64 {
-	data[off] as I64 << 8 | data[off + 1] as I64
+	((data[off] as I64) << 8) | (data[off + 1] as I64)
 }
 
 fun T_ReadU32(data: List[U8], off: I64) -> I64 {
-	data[off] as I64 << 24 | data[off + 1] as I64 << 16 | data[off + 2] as I64 << 8 | data[off + 3] as I64
+	((data[off] as I64) << 24) | ((data[off + 1] as I64) << 16) | ((data[off + 2] as I64) << 8) | (data[off + 3] as I64)
 }
 
 fun T_WriteU32(data: List[U8], off: I64, v: I64) {
-	data[off] = (v >> 24 & 255) as U8
-	data[off + 1] = (v >> 16 & 255) as U8
-	data[off + 2] = (v >> 8 & 255) as U8
+	data[off] = ((v >> 24) & 255) as U8
+	data[off + 1] = ((v >> 16) & 255) as U8
+	data[off + 2] = ((v >> 8) & 255) as U8
 	data[off + 3] = (v & 255) as U8
 }
 
@@ -223,7 +223,16 @@ fun T_BuildCompositeGlyph(comps: List[struct(I64, I64, I64)]) -> List[U8] {
 	out
 }
 
-fun T_BuildCompositeTransform(gid: I64, dx: I64, dy: I64, transformFlag: I64, a: I64, b: I64, c: I64, d: I64) -> List[U8] {
+fun T_BuildCompositeTransform(
+	gid: I64,
+	dx: I64,
+	dy: I64,
+	transformFlag: I64,
+	a: I64,
+	b: I64,
+	c: I64,
+	d: I64
+) -> List[U8] {
 	let out: List[U8] = []
 	T_PushI16(out, -1)
 	T_PushI16(out, 0)
@@ -387,7 +396,8 @@ fun T_FindTableRecord(data: List[U8], tag: String) -> I64 {
 	var i: I64 = 0
 	for i < numTables {
 		let rec = 12 + i * 16
-		if data[rec] == tag.ByteAt(0) && data[rec + 1] == tag.ByteAt(1) && data[rec + 2] == tag.ByteAt(2) && data[rec + 3] == tag.ByteAt(3) {
+		if data[rec] == tag.ByteAt(0) && data[rec + 1] == tag.ByteAt(1) &&
+				data[rec + 2] == tag.ByteAt(2) && data[rec + 3] == tag.ByteAt(3) {
 			return rec
 		}
 		i += 1
@@ -396,9 +406,9 @@ fun T_FindTableRecord(data: List[U8], tag: String) -> I64 {
 }
 
 fun T_NextRand(var state: U64) -> U64 {
-	state = state ^ state << 13u64
-	state = state ^ state >> 7u64
-	state = state ^ state << 17u64
+	state = state ^ (state << 13u64)
+	state = state ^ (state >> 7u64)
+	state = state ^ (state << 17u64)
 	state
 }
 
@@ -773,7 +783,10 @@ fun TestCompositeDagBudget(t: ^testing.Test) {
 		refs9.Push(.(1, 0, ri))
 		ri += 1
 	}
-	let ptsFont = match Font.Parse(T_BuildSyntheticFont([T_BuildSimpleGlyph(polyPts), T_BuildCompositeGlyph(refs10), T_BuildCompositeGlyph(refs9)]), FontOptions{}) {
+	let ptsFont = match Font.Parse(
+		T_BuildSyntheticFont([T_BuildSimpleGlyph(polyPts), T_BuildCompositeGlyph(refs10), T_BuildCompositeGlyph(refs9)]),
+		FontOptions{}
+	) {
 		.Ok(f) => f
 		.Err(e) => {
 			t.Fail("point-budget DAG Parse failed: " + e.ToString())
@@ -999,7 +1012,11 @@ fun TestFontParseRejects(t: ^testing.Test) {
 	T_AssertParseErr(t, badLoca, opts, .Truncated, "loca out of bounds")
 
 	// Composite cycle: glyph 1 -> glyph 2 -> glyph 1.
-	let cycleData = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_BuildCompositeGlyph([.(2, 0, 0)]), T_BuildCompositeGlyph([.(1, 0, 0)])])
+	let cycleData = T_BuildSyntheticFont([
+		T_SimpleSquare(0, 0, 100, 100),
+		T_BuildCompositeGlyph([.(2, 0, 0)]),
+		T_BuildCompositeGlyph([.(1, 0, 0)])
+	])
 	let cycleFont = match Font.Parse(cycleData, opts) {
 		.Ok(f) => f
 		.Err(e) => {
@@ -1082,7 +1099,7 @@ fun TestFontFuzzNoPanic(t: ^testing.Test) {
 			let idx = (r1 % len as U64) as I64
 			let flip = (r2 % 256u64) as I64
 			let old = mutated[idx]
-			mutated[idx] = (old as I64 ^ flip) as U8
+			mutated[idx] = ((old as I64) ^ flip) as U8
 			match Font.Parse(mutated, opts) {
 				.Ok(f) => T_TryParseAndRaster(f)
 				.Err(_) => {}
