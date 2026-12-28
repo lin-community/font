@@ -179,7 +179,7 @@ def Font {
 		glyphId: U32,
 		emPx: F64,
 		var ws: RasterWorkspace,
-		var out: List[U8]
+		var out: List[U8],
 	) -> GlyphBitmap ! FontError {
 		out.Clear()
 		if emPx != emPx || emPx <= 0.0 {

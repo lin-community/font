@@ -231,7 +231,7 @@ fun T_BuildCompositeTransform(
 	a: I64,
 	b: I64,
 	c: I64,
-	d: I64
+	d: I64,
 ) -> List[U8] {
 	let out: List[U8] = []
 	T_PushI16(out, -1)
@@ -785,7 +785,7 @@ fun TestCompositeDagBudget(t: ^testing.Test) {
 	}
 	let ptsFont = match Font.Parse(
 		T_BuildSyntheticFont([T_BuildSimpleGlyph(polyPts), T_BuildCompositeGlyph(refs10), T_BuildCompositeGlyph(refs9)]),
-		FontOptions{}
+		FontOptions{},
 	) {
 		.Ok(f) => f
 		.Err(e) => {
@@ -1015,7 +1015,7 @@ fun TestFontParseRejects(t: ^testing.Test) {
 	let cycleData = T_BuildSyntheticFont([
 		T_SimpleSquare(0, 0, 100, 100),
 		T_BuildCompositeGlyph([.(2, 0, 0)]),
-		T_BuildCompositeGlyph([.(1, 0, 0)])
+		T_BuildCompositeGlyph([.(1, 0, 0)]),
 	])
 	let cycleFont = match Font.Parse(cycleData, opts) {
 		.Ok(f) => f
@@ -1083,7 +1083,7 @@ fun TestFontFuzzNoPanic(t: ^testing.Test) {
 		if i % 2 == 0 {
 			let r = T_NextRand(var state)
 			let cut = 1 + (r % len as U64) as I64
-			var trunc: List[U8] = []
+			let trunc: List[U8] = []
 			var j: I64 = 0
 			for j < cut {
 				trunc.Push(base[j])

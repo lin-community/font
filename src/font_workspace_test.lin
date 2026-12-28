@@ -305,7 +305,7 @@ fun TestRasterizeGlyphIntoDifferential(t: ^testing.Test) {
 			t.Equal(out.Len(), bmInto.width * bmInto.height)
 			t.Assert(
 				WsBytesEqual(out, bmAlloc.coverage),
-				"RasterizeGlyphInto differs from Rasterize at gid=" + gid.ToString()
+				"RasterizeGlyphInto differs from Rasterize at gid=" + gid.ToString(),
 			)
 			if gid % 4u32 == 0u32 || sz == 32.0 {
 				let refCov = match RefRasterizeNaive(f, gid, sz) {
@@ -317,7 +317,7 @@ fun TestRasterizeGlyphIntoDifferential(t: ^testing.Test) {
 				}
 				t.Assert(
 					WsBytesEqual(out, refCov),
-					"RasterizeGlyphInto differs from naive reference at gid=" + gid.ToString()
+					"RasterizeGlyphInto differs from naive reference at gid=" + gid.ToString(),
 				)
 			}
 			tested += 1
@@ -429,7 +429,7 @@ fun TestRasterWorkspaceWarmReuse1000(t: ^testing.Test) {
 	var out: List[U8] = []
 	let samples: List[U32] = [
 		'g' as U32, '@' as U32, 'W' as U32, '%' as U32, 'Q' as U32, '&' as U32, 0x00E9u32,
-		'A' as U32
+		'A' as U32,
 	]
 	let sizes: List[F64] = [14.0, 24.0, 32.0, 48.0, 64.0]
 	var totalBytes: I64 = 0

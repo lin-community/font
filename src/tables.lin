@@ -1,7 +1,5 @@
 //! Big-endian sfnt table directory and `head` / `hhea` / `hmtx` / `maxp` / `name` readers.
 
-import core.bits
-
 /// Reads an unsigned 16-bit big-endian integer from a zero-copy slice.
 fun ReadU16Be(data: Slice[U8], offset: I64) -> I64 ! FontError {
 	if offset < 0 || offset + 2 > data.Len() {

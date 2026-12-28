@@ -161,7 +161,7 @@ fun ParseSimpleGlyph(
 	xMin: I64,
 	yMin: I64,
 	xMax: I64,
-	yMax: I64
+	yMax: I64,
 ) -> RawGlyph ! FontError {
 	if numContours <= 0 {
 		return .Ok(RawGlyph{
@@ -319,7 +319,7 @@ fun ParseCompositeGlyph(
 	xMax: I64,
 	yMax: I64,
 	depth: I64,
-	state: List[I64]
+	state: List[I64],
 ) -> RawGlyph ! FontError {
 	let data = src.data
 	let end = start + length

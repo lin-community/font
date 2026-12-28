@@ -10,7 +10,7 @@ fun FlattenQuadratic(
 	x2: F64,
 	y2: F64,
 	tol: F64,
-	depth: I64
+	depth: I64,
 ) {
 	let dx = 2.0 * cx - x0 - x2
 	let dy = 2.0 * cy - y0 - y2
@@ -130,7 +130,7 @@ fun FlattenRawContoursInto(
 	scale: F64,
 	tol: F64,
 	flatPts: List[struct(F64, F64)],
-	contourLens: List[I64]
+	contourLens: List[I64],
 ) {
 	flatPts.Clear()
 	contourLens.Clear()

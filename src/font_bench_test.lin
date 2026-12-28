@@ -22,19 +22,19 @@ fun BenchParseFont() -> Font {
 fun BenchFontParse(b: ^testing.Bench) {
 	let data = BenchLoadFontBytes()
 	b.SetBytes(data.Len())
-	b.Iter(() => {
+	b.Iter { =>
 		match Font.Parse(data, FontOptions{}) {
 			.Ok(f) => b.Keep(f)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchCmapLookupMixed(b: ^testing.Bench) {
 	let f = BenchParseFont()
 	b.SetBytes(64)
-	b.Iter(() => {
+	b.Iter { =>
 		var sum: U32 = 0u32
 		var i: I64 = 0
 		for i < 16 {
@@ -45,14 +45,14 @@ fun BenchCmapLookupMixed(b: ^testing.Bench) {
 			i += 1
 		}
 		b.Keep(sum)
-	})
+	}
 }
 
 @Bench
 fun BenchGlyphMetrics(b: ^testing.Bench) {
 	let f = BenchParseFont()
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		var sum: I64 = 0
 		var i: I64 = 0
 		for i < 64 {
@@ -67,43 +67,43 @@ fun BenchGlyphMetrics(b: ^testing.Bench) {
 			i += 1
 		}
 		b.Keep(sum)
-	})
+	}
 }
 
 @Bench
 fun BenchGlyphOutlineA(b: ^testing.Bench) {
 	let f = BenchParseFont()
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		match f.GlyphOutlineOf(36u32) {
 			.Ok(o) => b.Keep(o.contours.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchRasterizeA32(b: ^testing.Bench) {
 	let f = BenchParseFont()
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		match f.Rasterize(36u32, 32.0) {
 			.Ok(bm) => b.Keep(bm.coverage.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
 fun BenchRasterizeCodepointG48(b: ^testing.Bench) {
 	let f = BenchParseFont()
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		match f.RasterizeCodepoint('g' as U32, 48.0) {
 			.Ok(bm) => b.Keep(bm.coverage.Len())
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 struct RasterBenchState {
@@ -119,12 +119,12 @@ fun BenchRasterizeGlyphIntoA32(b: ^testing.Bench) {
 	// Warm up output buffer before timing steady-state reuse.
 	_ = f.RasterizeGlyphInto(gid, 32.0, var st.ws, var st.out)
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		match f.RasterizeGlyphInto(gid, 32.0, var st.ws, var st.out) {
 			.Ok(bm) => b.Keep(st.out.Len() + bm.advancePx)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -134,12 +134,12 @@ fun BenchRasterizeGlyphIntoG48(b: ^testing.Bench) {
 	let st = box RasterBenchState{ ws: RasterWorkspace.WithCapacity(256, 96); out: [] }
 	_ = f.RasterizeGlyphInto(gid, 48.0, var st.ws, var st.out)
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		match f.RasterizeGlyphInto(gid, 48.0, var st.ws, var st.out) {
 			.Ok(bm) => b.Keep(st.out.Len() + bm.advancePx)
 			.Err(_) => b.Keep(0)
 		}
-	})
+	}
 }
 
 @Bench
@@ -152,7 +152,7 @@ fun BenchRasterizeAsciiRun24(b: ^testing.Bench) {
 		cp += 1u32
 	}
 	b.SetBytes(95)
-	b.Iter(() => {
+	b.Iter { =>
 		var sum: I64 = 0
 		var c: U32 = 32u32
 		for c < 127u32 {
@@ -165,21 +165,21 @@ fun BenchRasterizeAsciiRun24(b: ^testing.Bench) {
 			c += 1u32
 		}
 		b.Keep(sum)
-	})
+	}
 }
 
 @Bench
 fun BenchRasterizeGlyphIntoComplex64(b: ^testing.Bench) {
 	let f = BenchParseFont()
 	let gids: List[U32] = [
-		f.GlyphId('@' as U32), f.GlyphId('%' as U32), f.GlyphId('&' as U32), f.GlyphId(0x00E9u32)
+		f.GlyphId('@' as U32), f.GlyphId('%' as U32), f.GlyphId('&' as U32), f.GlyphId(0x00E9u32),
 	]
 	let st = box RasterBenchState{ ws: RasterWorkspace.WithCapacity(512, 128); out: [] }
 	for gid in gids {
 		_ = f.RasterizeGlyphInto(gid, 64.0, var st.ws, var st.out)
 	}
 	b.SetBytes(0)
-	b.Iter(() => {
+	b.Iter { =>
 		var sum: I64 = 0
 		for gid in gids {
 			match f.RasterizeGlyphInto(gid, 64.0, var st.ws, var st.out) {
@@ -190,5 +190,5 @@ fun BenchRasterizeGlyphIntoComplex64(b: ^testing.Bench) {
 			}
 		}
 		b.Keep(sum)
-	})
+	}
 }
