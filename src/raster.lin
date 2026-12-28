@@ -341,139 +341,150 @@ fun RasterFillCoverageInto(var ws: RasterWorkspace, left: I64, top: I64, width: 
 	var activeStart: I64 = 0
 	var edgeEnd: I64 = 0
 	var row = height - 1
-	for row >= 0 {
-		var c0: I64 = 0
-		for c0 < width {
-			rowHits[c0] = 0
-			c0 += 1
-		}
-		let baseY = (top - row - 1) as F64
-		var j: I64 = 0
-		for j < 4 {
-			let subOff = if j == 0 {
-				0.125
-			} else if j == 1 {
-				0.375
-			} else if j == 2 {
-				0.625
-			} else {
-				0.875
-			}
-			let y = baseY + subOff
-			for edgeEnd < nEdges && edges[edgeEnd].yLo <= y {
-				edgeEnd += 1
-			}
-			xs.Clear()
-			var ei = activeStart
-			for ei < edgeEnd {
-				let edge = edges[ei]
-				if y >= edge.yHi {
-					edges[ei] = edges[activeStart]
-					edges[activeStart] = edge
-					activeStart += 1
-				} else {
-					let x = edge.x0 + (y - edge.y0) * edge.slope
-					xs.Push(RasterIntersection{ x: x; dir: edge.dir })
+	fixed (rowHits, out) {
+		// SAFETY: `rowHits` has length `width`, `out` has length `width * height`, and `COVERAGE_TABLE` has 17 entries.
+		unsafe {
+			let hp = rowHits.AsPtr()
+			let op = out.AsPtr()
+			for row >= 0 {
+				var c0: I64 = 0
+				for c0 < width {
+					*(hp + c0) = 0
+					c0 += 1
 				}
-				ei += 1
-			}
-
-			let nI = xs.Len()
-			if nI >= 2 {
-				SortIntersections(xs)
-				intervals.Clear()
-				var winding: I64 = 0
-				var startX: F64 = 0.0
-				var k: I64 = 0
-				for k < nI {
-					let x = xs[k].x
-					var dsum: I64 = 0
-					var kk = k
-					for kk < nI {
-						if xs[kk].x != x {
-							break
+				let baseY = (top - row - 1) as F64
+				var j: I64 = 0
+				for j < 4 {
+					let subOff = if j == 0 {
+						0.125
+					} else if j == 1 {
+						0.375
+					} else if j == 2 {
+						0.625
+					} else {
+						0.875
+					}
+					let y = baseY + subOff
+					for edgeEnd < nEdges && edges[edgeEnd].yLo <= y {
+						edgeEnd += 1
+					}
+					xs.Clear()
+					var ei = activeStart
+					for ei < edgeEnd {
+						let edge = edges[ei]
+						if y >= edge.yHi {
+							edges[ei] = edges[activeStart]
+							edges[activeStart] = edge
+							activeStart += 1
+						} else {
+							let x = edge.x0 + (y - edge.y0) * edge.slope
+							xs.Push(RasterIntersection{ x: x; dir: edge.dir })
 						}
-						dsum += xs[kk].dir
-						kk += 1
+						ei += 1
 					}
-					k = kk
-					let prev = winding
-					winding += dsum
-					if prev == 0 && winding != 0 {
-						startX = x
-					} else if prev != 0 && winding == 0 {
-						intervals.Push(RasterInterval{ start: startX; end: x })
+
+					let nI = xs.Len()
+					if nI >= 2 {
+						SortIntersections(xs)
+						intervals.Clear()
+						var winding: I64 = 0
+						var startX: F64 = 0.0
+						var k: I64 = 0
+						for k < nI {
+							let x = xs[k].x
+							var dsum: I64 = 0
+							var kk = k
+							for kk < nI {
+								if xs[kk].x != x {
+									break
+								}
+								dsum += xs[kk].dir
+								kk += 1
+							}
+							k = kk
+							let prev = winding
+							winding += dsum
+							if prev == 0 && winding != 0 {
+								startX = x
+							} else if prev != 0 && winding == 0 {
+								intervals.Push(RasterInterval{ start: startX; end: x })
+							}
+						}
+
+						let nIntervals = intervals.Len()
+						if nIntervals > 0 {
+							let minX = intervals[0].start
+							let maxX = intervals[nIntervals - 1].end
+							var colStart = FloorToI64(minX) - left - 1
+							if colStart < 0 {
+								colStart = 0
+							}
+							if colStart > width {
+								colStart = width
+							}
+							var colEnd = CeilToI64(maxX) - left + 1
+							if colEnd < 0 {
+								colEnd = 0
+							}
+							if colEnd > width {
+								colEnd = width
+							}
+							var q: I64 = 0
+							var col = colStart
+							fixed (intervals) {
+								// SAFETY: `intervals` is pinned with length `nIntervals` and `q < nIntervals` guards every deref.
+								let ip = intervals.AsPtr()
+								for col < colEnd {
+									if q >= nIntervals {
+										break
+									}
+									let leftX = (left + col) as F64
+									var hits = *(hp + col)
+									let s0 = leftX + 0.125
+									for q < nIntervals && s0 >= ip[q].end {
+										q += 1
+									}
+									if q < nIntervals && s0 >= ip[q].start {
+										hits += 1
+									}
+									let s1 = leftX + 0.375
+									for q < nIntervals && s1 >= ip[q].end {
+										q += 1
+									}
+									if q < nIntervals && s1 >= ip[q].start {
+										hits += 1
+									}
+									let s2 = leftX + 0.625
+									for q < nIntervals && s2 >= ip[q].end {
+										q += 1
+									}
+									if q < nIntervals && s2 >= ip[q].start {
+										hits += 1
+									}
+									let s3 = leftX + 0.875
+									for q < nIntervals && s3 >= ip[q].end {
+										q += 1
+									}
+									if q < nIntervals && s3 >= ip[q].start {
+										hits += 1
+									}
+									*(hp + col) = hits
+									col += 1
+								}
+							}
+						}
 					}
+					j += 1
 				}
 
-				let nIntervals = intervals.Len()
-				if nIntervals > 0 {
-					let minX = intervals[0].start
-					let maxX = intervals[nIntervals - 1].end
-					var colStart = FloorToI64(minX) - left - 1
-					if colStart < 0 {
-						colStart = 0
-					}
-					if colStart > width {
-						colStart = width
-					}
-					var colEnd = CeilToI64(maxX) - left + 1
-					if colEnd < 0 {
-						colEnd = 0
-					}
-					if colEnd > width {
-						colEnd = width
-					}
-					var q: I64 = 0
-					var col = colStart
-					for col < colEnd {
-						if q >= nIntervals {
-							break
-						}
-						let leftX = (left + col) as F64
-						var hits = rowHits[col]
-						let s0 = leftX + 0.125
-						for q < nIntervals && s0 >= intervals[q].end {
-							q += 1
-						}
-						if q < nIntervals && s0 >= intervals[q].start {
-							hits += 1
-						}
-						let s1 = leftX + 0.375
-						for q < nIntervals && s1 >= intervals[q].end {
-							q += 1
-						}
-						if q < nIntervals && s1 >= intervals[q].start {
-							hits += 1
-						}
-						let s2 = leftX + 0.625
-						for q < nIntervals && s2 >= intervals[q].end {
-							q += 1
-						}
-						if q < nIntervals && s2 >= intervals[q].start {
-							hits += 1
-						}
-						let s3 = leftX + 0.875
-						for q < nIntervals && s3 >= intervals[q].end {
-							q += 1
-						}
-						if q < nIntervals && s3 >= intervals[q].start {
-							hits += 1
-						}
-						rowHits[col] = hits
-						col += 1
-					}
+				let rowPtr = op + row * width
+				var c: I64 = 0
+				for c < width {
+					*(rowPtr + c) = CoverageFromHits(*(hp + c))
+					c += 1
 				}
+				row -= 1
 			}
-			j += 1
 		}
-
-		let rowBase = row * width
-		var c: I64 = 0
-		for c < width {
-			out[rowBase + c] = CoverageFromHits(rowHits[c])
-			c += 1
-		}
-		row -= 1
 	}
 }
