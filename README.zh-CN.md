@@ -1,5 +1,7 @@
 # font
 
+[English](README.md) | 简体中文
+
 纯 Lin 实现的 TrueType（`glyf`/`loca`）字体解析、字形轮廓提取与抗锯齿软件光栅化库。零第三方依赖、零 FFI（无 `std.ffi` / `@Extern` / `@Link`），所有畸形或截断输入均返回结构化 `FontError` 而不 panic。
 
 ## 特性
@@ -17,7 +19,7 @@
 lin add lin-community/font
 ```
 
-需要 Lin `>=0.21.0`。
+需要 Lin `>=0.22.0`。
 
 ## 快速上手
 

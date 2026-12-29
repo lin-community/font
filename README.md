@@ -1,5 +1,7 @@
 # font
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin TrueType (`glyf`/`loca`) font parser, glyph outline extractor, and anti-aliased software rasterizer for the [Lin](https://github.com/linlang-dev/lin) language. Zero third-party dependencies, zero FFI (`std.ffi`/`@Extern`/`@Link`-free), fully deterministic, and safe on malformed or truncated input (returns typed `FontError` values instead of panicking).
 
 纯 Lin 实现的 TrueType 字体解析与抗锯齿光栅化库：支持 `glyf`/`loca` 简单及复合字形、`cmap` format 4/12、`head`/`hhea`/`hmtx`/`maxp`/`name` 表，零第三方依赖、零 FFI，解析/光栅化全部返回 `FontError` typed error。
@@ -23,7 +25,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = ">=0.1.6"
+"lin-community/font" = ">=0.1.7"
 ```
 
 Then fetch:
@@ -160,7 +162,7 @@ Note: `RasterizeGlyphInto` eliminates all steady-state scratch and output alloca
 
 ## Development / 开发与测试
 
-Verified on Lin 0.21.3 (compatible with `lin = ">=0.21.0"`):
+Requires `lin = ">=0.22.0"`:
 
 ```bash
 lin fmt --check .
