@@ -1,7 +1,7 @@
 // --- Quadratic curve flattening ---
 
-/// Recursively subdivides quadratic Bezier `(x0,y0)-(cx,cy)-(x2,y2)` until flat within `tol`.
-fun FlattenQuadratic(
+/// Recursively subdivides quadratic Bezier `(x0,y0)-(cx,cy)-(x2,y2)` until flat within `limitSq = (4*tol)^2`.
+fun FlattenQuadraticSq(
 	out: List[struct(F64, F64)],
 	x0: F64,
 	y0: F64,
@@ -9,13 +9,12 @@ fun FlattenQuadratic(
 	cy: F64,
 	x2: F64,
 	y2: F64,
-	tol: F64,
+	limitSq: F64,
 	depth: I64,
 ) {
 	let dx = 2.0 * cx - x0 - x2
 	let dy = 2.0 * cy - y0 - y2
-	let limit = 4.0 * tol
-	if depth >= 12 || dx * dx + dy * dy <= limit * limit {
+	if depth >= 12 || dx * dx + dy * dy <= limitSq {
 		out.Push(.(x2, y2))
 		return
 	}
@@ -25,15 +24,21 @@ fun FlattenQuadratic(
 	let by = 0.5 * (cy + y2)
 	let mx = 0.5 * (ax + bx)
 	let my = 0.5 * (ay + by)
-	FlattenQuadratic(out, x0, y0, ax, ay, mx, my, tol, depth + 1)
-	FlattenQuadratic(out, mx, my, bx, by, x2, y2, tol, depth + 1)
+	FlattenQuadraticSq(out, x0, y0, ax, ay, mx, my, limitSq, depth + 1)
+	FlattenQuadraticSq(out, mx, my, bx, by, x2, y2, limitSq, depth + 1)
 }
 
-/// Flattens one TrueType contour (implied on-curve midpoints) and appends vertices to `out`.
-/// Returns the number of vertices appended for this contour (`0` if `points` is empty).
-fun FlattenContourInto(points: List[GlyfPoint], scale: F64, tol: F64, out: List[struct(F64, F64)]) -> I64 {
-	let n = points.Len()
-	if n == 0 {
+/// Flattens one TrueType contour stored at `points[ptStart..ptStart + n]` and appends vertices to `out`.
+/// Returns the number of vertices appended for this contour (`0` if `n <= 0`).
+fun FlattenContourSliceInto(
+	points: List[GlyfPoint],
+	ptStart: I64,
+	n: I64,
+	scale: F64,
+	limitSq: F64,
+	out: List[struct(F64, F64)],
+) -> I64 {
+	if n <= 0 {
 		return 0
 	}
 	let startLen = out.Len()
@@ -41,8 +46,9 @@ fun FlattenContourInto(points: List[GlyfPoint], scale: F64, tol: F64, out: List[
 	var firstOn: I64 = -1
 	var i: I64 = 0
 	for i < n {
-		if points[i].onCurve && firstOn < 0 {
+		if points[ptStart + i].onCurve {
 			firstOn = i
+			break
 		}
 		i += 1
 	}
@@ -50,12 +56,12 @@ fun FlattenContourInto(points: List[GlyfPoint], scale: F64, tol: F64, out: List[
 	var startY: F64 = 0.0
 	var seqLen: I64 = n
 	if firstOn >= 0 {
-		let p0 = points[firstOn]
+		let p0 = points[ptStart + firstOn]
 		startX = p0.x * scale
 		startY = p0.y * scale
 	} else {
-		let first = points[0]
-		let last = points[n - 1]
+		let first = points[ptStart]
+		let last = points[ptStart + n - 1]
 		startX = 0.5 * (last.x * scale + first.x * scale)
 		startY = 0.5 * (last.y * scale + first.y * scale)
 		seqLen = n + 1
@@ -68,40 +74,43 @@ fun FlattenContourInto(points: List[GlyfPoint], scale: F64, tol: F64, out: List[
 	var ctrlY: F64 = 0.0
 	i = 1
 	for i < seqLen {
-		let src = if firstOn >= 0 {
-			points[(firstOn + i) % n]
+		let srcIdx = if firstOn >= 0 {
+			let idx = firstOn + i
+			ptStart + (if idx >= n { idx - n } else { idx })
 		} else {
-			points[i - 1]
+			ptStart + i - 1
 		}
-		let p = GlyfPoint{ x: src.x * scale; y: src.y * scale; onCurve: src.onCurve }
-		if p.onCurve {
+		let src = points[srcIdx]
+		let px = src.x * scale
+		let py = src.y * scale
+		if src.onCurve {
 			if hasCtrl {
-				FlattenQuadratic(out, curX, curY, ctrlX, ctrlY, p.x, p.y, tol, 0)
+				FlattenQuadraticSq(out, curX, curY, ctrlX, ctrlY, px, py, limitSq, 0)
 				hasCtrl = false
 			} else {
-				out.Push(.(p.x, p.y))
+				out.Push(.(px, py))
 			}
-			curX = p.x
-			curY = p.y
+			curX = px
+			curY = py
 		} else {
 			if hasCtrl {
-				let mx = 0.5 * (ctrlX + p.x)
-				let my = 0.5 * (ctrlY + p.y)
-				FlattenQuadratic(out, curX, curY, ctrlX, ctrlY, mx, my, tol, 0)
+				let mx = 0.5 * (ctrlX + px)
+				let my = 0.5 * (ctrlY + py)
+				FlattenQuadraticSq(out, curX, curY, ctrlX, ctrlY, mx, my, limitSq, 0)
 				curX = mx
 				curY = my
-				ctrlX = p.x
-				ctrlY = p.y
+				ctrlX = px
+				ctrlY = py
 			} else {
-				ctrlX = p.x
-				ctrlY = p.y
+				ctrlX = px
+				ctrlY = py
 				hasCtrl = true
 			}
 		}
 		i += 1
 	}
 	if hasCtrl {
-		FlattenQuadratic(out, curX, curY, ctrlX, ctrlY, startX, startY, tol, 0)
+		FlattenQuadraticSq(out, curX, curY, ctrlX, ctrlY, startX, startY, limitSq, 0)
 	}
 	if out.Len() - startLen > 1 {
 		let lastPt = out[out.Len() - 1]
@@ -110,6 +119,12 @@ fun FlattenContourInto(points: List[GlyfPoint], scale: F64, tol: F64, out: List[
 		}
 	}
 	out.Len() - startLen
+}
+
+/// Flattens one TrueType contour (implied on-curve midpoints) and appends vertices to `out`.
+fun FlattenContourInto(points: List[GlyfPoint], scale: F64, tol: F64, out: List[struct(F64, F64)]) -> I64 {
+	let limit = 4.0 * tol
+	FlattenContourSliceInto(points, 0, points.Len(), scale, limit * limit, out)
 }
 
 /// Flattens one TrueType contour (implied on-curve midpoints) into a closed polyline.
@@ -121,6 +136,31 @@ fun FlattenContour(points: List[GlyfPoint], scale: F64, tol: F64) -> List[struct
 	let out: List[struct(F64, F64)] = List[struct(F64, F64)].WithCapacity(n * 2 + 4)
 	_ = FlattenContourInto(points, scale, tol, out)
 	out
+}
+
+/// Flattens flat workspace contours into caller-owned flat vertex and contour-length buffers,
+/// reusing existing capacity with zero heap allocations in steady state.
+fun FlattenFlatContoursInto(
+	glyfPts: List[GlyfPoint],
+	glyfContourLens: List[I64],
+	scale: F64,
+	tol: F64,
+	flatPts: List[struct(F64, F64)],
+	contourLens: List[I64],
+) {
+	flatPts.Clear()
+	contourLens.Clear()
+	contourLens.Reserve(glyfContourLens.Len())
+	let limit = 4.0 * tol
+	let limitSq = limit * limit
+	var offset: I64 = 0
+	for clen in glyfContourLens {
+		let len = FlattenContourSliceInto(glyfPts, offset, clen, scale, limitSq, flatPts)
+		if len > 0 {
+			contourLens.Push(len)
+		}
+		offset += clen
+	}
 }
 
 /// Flattens all contours into caller-owned flat vertex and contour-length buffers, reusing
@@ -135,8 +175,10 @@ fun FlattenRawContoursInto(
 	flatPts.Clear()
 	contourLens.Clear()
 	contourLens.Reserve(contours.Len())
+	let limit = 4.0 * tol
+	let limitSq = limit * limit
 	for contour in contours {
-		let len = FlattenContourInto(contour, scale, tol, flatPts)
+		let len = FlattenContourSliceInto(contour, 0, contour.Len(), scale, limitSq, flatPts)
 		if len > 0 {
 			contourLens.Push(len)
 		}
@@ -146,10 +188,15 @@ fun FlattenRawContoursInto(
 /// Flattens all contours with a uniform coordinate scale and curve tolerance.
 fun FlattenRawContours(contours: List[List[GlyfPoint]], scale: F64, tol: F64) -> List[List[struct(F64, F64)]] {
 	let result: List[List[struct(F64, F64)]] = List[List[struct(F64, F64)]].WithCapacity(contours.Len())
+	let limit = 4.0 * tol
+	let limitSq = limit * limit
 	for contour in contours {
-		let poly = FlattenContour(contour, scale, tol)
-		if poly.Len() > 0 {
-			result.Push(poly)
+		let n = contour.Len()
+		if n > 0 {
+			let poly: List[struct(F64, F64)] = List[struct(F64, F64)].WithCapacity(n * 2 + 4)
+			if FlattenContourSliceInto(contour, 0, n, scale, limitSq, poly) > 0 {
+				result.Push(poly)
+			}
 		}
 	}
 	result

@@ -25,7 +25,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = ">=0.1.7"
+"lin-community/font" = ">=0.1.8"
 ```
 
 Then fetch:
@@ -135,30 +135,34 @@ All public types live in the package module (`import font`); methods are availab
 
 ## Performance / 性能
 
-- Zero-copy parsing: the shared `List[U8]` input is viewed as `Slice[U8]` everywhere internally; table tags are 4-byte `.rodata` byte-slice constants compared with slice equality.
+- **100% safe pure Lin (`0 unsafe`)**: zero FFI, zero `unsafe` blocks across all `src/*.lin`.
+- Zero-copy parsing: the shared `List[U8]` input is viewed as `Slice[U8]` everywhere internally; sfnt table tags are compared as packed 32-bit integers, and `name` table UTF-16BE decoding runs only for the winning family/style records.
 - `.rodata` tables: coverage quantization uses a `const COVERAGE_TABLE: Slice[U8]` lookup table (no runtime multiply/divide per pixel).
-- `@NoGC` hot helpers: table reads (`PeekU16`/`PeekU32`/`PeekI16`, endian readers), CMAP format 4/12 lookups, raster rounding, and coverage quantization avoid GC safepoints.
-- `cmap` lookup: format 12 binary search and sorted format 4 binary search over validated segments (with a linear fallback for legacy non-strict tables).
-- Zero-steady-state-allocation workspace rasterizer (`0.1.6`): `FlattenRawContoursInto` writes into flat `ws.flatPts`/`ws.contourLens` buffers (eliminating nested `List[List[...]]` allocations); `RasterFillCoverageInto` reuses `ws.edges`/`ws.xs`/`ws.intervals`/`ws.rowHits` and caller-owned `out`, precomputes edge `slope` (removing per-subscanline division), sorts intersections with small-count fast paths + heapsort, and runs an in-place bottom-to-top active-edge sweep.
+- `@NoGC` hot helpers: table reads (`PeekU16`/`PeekU32`/`PeekI16`, endian readers), CMAP format 4/12 binary-search lookups over validated segments, raster rounding, and coverage quantization avoid GC safepoints.
+- True zero-steady-state-allocation workspace rasterizer (`0.1.8`): `ParseRawGlyphFlatInto` decodes simple and composite glyphs (with in-place affine transform and O(1) point attachment) directly into `RasterWorkspace`'s flat scratch buffers; `FlattenFlatContoursInto` writes into flat `ws.flatPts`/`ws.contourLens`; `RasterFillCoverageInto` runs a 100%-safe top-to-bottom active-edge sweep with exact 4x subpixel interval span-fill and direct sequential `out.Push`, achieving **`0 B / 0 allocs`** in steady state across simple, composite, and full ASCII-run rasterization.
 
 ## Performance Baselines / 性能基线
 
-Idle serial `lin bench . --samples 5 --time 200ms` (Lin `0.21.3`, `aarch64-macos`, `0.1.5` → `0.1.6`):
+Measured with official `Lin 0.22.0-rc.1` on `aarch64-macos` (`0 unsafe`, pure Lin):
 
-| Benchmark | Before Median | After Median | Delta | B/op (B→A) | allocs/op (B→A) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| `BenchFontParse` | 52.6 us | 46.4 us | -11.8% (1.13x) | 135 B → 135 B | 4 → 4 |
-| `BenchCmapLookupMixed` | 11.7 us | 10.8 us | -7.7% | 0 B → 0 B | 0 → 0 |
-| `BenchGlyphMetrics` | 6.5 us | 6.5 us | 0% | 0 B → 0 B | 0 → 0 |
-| `BenchGlyphOutlineA` | 19.2 us | 16.9 us | -12.0% (1.14x) | 2.1 KB → 2.1 KB | 22 → 22 |
-| `BenchRasterizeA32` | 90.0 us | 79.1 us | -12.1% (1.14x) | 4.0 KB → 4.1 KB | 32 → 32 |
-| `BenchRasterizeCodepointG48` | 205.6 us | 142.2 us | -30.8% (1.45x) | 9.9 KB → 11.6 KB | 32 → 32 |
-| `BenchRasterizeGlyphIntoA32` *(new)* | - | 66.3 us | 1.36x vs old A32 | 1.3 KB | 17 |
-| `BenchRasterizeGlyphIntoG48` *(new)* | - | 128.0 us | 1.61x vs old G48 | 2.4 KB | 17 |
-| `BenchRasterizeAsciiRun24` *(new)* | - | 4.0 ms | new | 141.7 KB | 1499 |
-| `BenchRasterizeGlyphIntoComplex64` *(new)* | - | 890.2 us | new | 13.4 KB | 95 |
+```bash
+lin bench --opt speed --samples 5 --time 200ms .
+```
 
-Note: `RasterizeGlyphInto` eliminates all steady-state scratch and output allocations (`32 → 17` allocs/op, `4.0 KB → 1.3 KB` on A32 and `9.9 KB → 2.4 KB` on G48); the remaining `17` allocs/op come from per-glyph `ParseRawGlyph` contour parsing (see Known Limitations).
+| Benchmark | `0.1.7` -> `0.1.8` Median | Speedup | B/op (`0.1.7` -> `0.1.8`) | allocs/op (`0.1.7` -> `0.1.8`) |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchFontParse` | 25.2 µs -> **24.3 µs** | 1.04x | 133 B -> 93 B | 4 -> 4 |
+| `BenchCmapLookupMixed` | 10.3 µs -> **7.4 µs** | **1.39x** | 0 B -> 0 B | 0 -> 0 |
+| `BenchGlyphMetrics` | 1.9 µs -> **1.8 µs** | 1.06x | 0 B -> 0 B | 0 -> 0 |
+| `BenchGlyphOutlineA` | 4.3 µs -> **4.3 µs** | 1.00x | 2.1 KB -> 2.5 KB | 22 -> 24 |
+| `BenchRasterizeA32` | 28.9 µs -> **22.2 µs** | **1.30x** | 4.1 KB -> 4.0 KB | 32 -> 25 |
+| `BenchRasterizeCodepointG48` | 58.0 µs -> **44.6 µs** | **1.30x** | 11.5 KB -> 11.0 KB | 32 -> 25 |
+| `BenchRasterizeGlyphIntoA32` | 26.2 µs -> **19.2 µs** | **1.36x** | 1.3 KB -> **0 B** | 17 -> **0** |
+| `BenchRasterizeGlyphIntoG48` | 55.1 µs -> **39.0 µs** | **1.41x** | 2.4 KB -> **0 B** | 17 -> **0** |
+| `BenchRasterizeAsciiRun24` | 1.7 ms -> **1.2 ms** | **1.42x** | 142.6 KB -> **0 B** | 1,507 -> **0** |
+| `BenchRasterizeGlyphIntoComplex64` | 380.2 µs -> **270.3 µs** | **1.41x** | 13.8 KB -> **0 B** | 98 -> **0** |
+
+Note: `0.1.8` removes all 3 `unsafe` blocks from `src/raster.lin` while achieving true **`0 B / 0 allocs`** across all four `RasterizeGlyphInto` benchmarks (including composite glyphs like `é` and 95-glyph ASCII runs).
 
 ## Development / 开发与测试
 
@@ -193,7 +197,6 @@ Per spec 14 GF-D3 and `font` 0.1.0 scope:
 - **Bitmap size caps**: each bitmap dimension is capped by `FontOptions.maxGlyphBitmapPx` (default 512, hard max 4096); `emPx` is capped at `1,000,000` (`TooLarge` above that).
 - **Lowercase/F64 math**: `advancePx` uses round-half-away-from-zero via basic arithmetic; `coverage` is 8-bit quantized from 16 samples per pixel (not analytic coverage).
 - **Deterministic, no global mutable state**: `Font` values copy metadata and share the immutable input byte list; `RasterWorkspace` is caller-owned per worker and not shared across threads.
-- **Per-glyph outline parsing**: `ParseRawGlyph` still allocates temporary contour arrays per call (planned `RawGlyph` scratch pooling in a future release).
 
 ## License / 许可证
 

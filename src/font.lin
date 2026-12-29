@@ -154,14 +154,27 @@ def Font {
 	/// Returns the flattened outline (font units) and bounding box of `glyphId`.
 	pub fun GlyphOutlineOf(self, glyphId: U32) -> GlyphOutline ! FontError {
 		let gid = glyphId as I64
-		let raw = try ParseRawGlyph(self.glyf, gid)
-		let contours = FlattenRawContours(raw.contours, 1.0, OUTLINE_FLATTEN_TOLERANCE)
+		var ws = RasterWorkspace.New()
+		let bbox = try ParseRawGlyphFlatInto(self.glyf, gid, var ws)
+		let contours: List[List[struct(F64, F64)]] = List[List[struct(F64, F64)]].WithCapacity(ws.glyfContourLens.Len())
+		let limit = 4.0 * OUTLINE_FLATTEN_TOLERANCE
+		let limitSq = limit * limit
+		var offset: I64 = 0
+		for clen in ws.glyfContourLens {
+			if clen > 0 {
+				let poly: List[struct(F64, F64)] = List[struct(F64, F64)].WithCapacity(clen * 2 + 4)
+				if FlattenContourSliceInto(ws.glyfPts, offset, clen, 1.0, limitSq, poly) > 0 {
+					contours.Push(poly)
+				}
+			}
+			offset += clen
+		}
 		.Ok(GlyphOutline{
 			contours: contours
-			xMin: raw.xMin
-			yMin: raw.yMin
-			xMax: raw.xMax
-			yMax: raw.yMax
+			xMin: bbox.xMin
+			yMin: bbox.yMin
+			xMax: bbox.xMax
+			yMax: bbox.yMax
 		})
 	}
 
@@ -172,7 +185,8 @@ def Font {
 	/// returned `GlyphBitmap` carries `width`/`height`/`left`/`top`/`advancePx` with `coverage`
 	/// intentionally empty (`[]`) to avoid copying. Callers read pixel bytes directly from `out`
 	/// (or call `Rasterize` if an owned `GlyphBitmap.coverage` is desired). Steady-state calls after
-	/// warm-up perform `0` heap allocations for scratch buffers (`ws`) and `out`.
+	/// warm-up perform `0` heap allocations across glyph decoding, curve flattening, rasterization,
+	/// and output coverage writing.
 	/// On error or empty glyphs, `out` is cleared.
 	pub fun RasterizeGlyphInto(
 		self,
@@ -192,48 +206,58 @@ def Font {
 		if gid < 0 || gid >= self.numGlyphs {
 			return .Err(FontError.New(.GlyphNotFound, "font: glyph id out of range"))
 		}
-		let raw = try ParseRawGlyph(self.glyf, gid)
+		let bbox = try ParseRawGlyphFlatInto(self.glyf, gid, var ws)
 		let metrics = try ReadHmtxMetrics(self.glyf.data, self.hmtxOffset, self.numberOfHMetrics, gid)
 		let scale = emPx / self.unitsPerEm as F64
 		let advancePx = RoundToI64(metrics.advanceWidth as F64 * scale)
-		if raw.contours.Len() == 0 {
+		if ws.glyfContourLens.Len() == 0 {
+			ws.coverage.Clear()
 			return .Ok(GlyphBitmap{
 				width: 0
 				height: 0
 				left: 0
 				top: 0
 				advancePx: advancePx
-				coverage: []
+				coverage: ws.coverage
 			})
 		}
-		let left = FloorToI64(raw.xMin as F64 * scale)
-		let right = CeilToI64(raw.xMax as F64 * scale)
-		let top = CeilToI64(raw.yMax as F64 * scale)
-		let bottom = FloorToI64(raw.yMin as F64 * scale)
+		let left = FloorToI64(bbox.xMin as F64 * scale)
+		let right = CeilToI64(bbox.xMax as F64 * scale)
+		let top = CeilToI64(bbox.yMax as F64 * scale)
+		let bottom = FloorToI64(bbox.yMin as F64 * scale)
 		let width = right - left
 		let height = top - bottom
 		if width <= 0 || height <= 0 {
+			ws.coverage.Clear()
 			return .Ok(GlyphBitmap{
 				width: 0
 				height: 0
 				left: 0
 				top: 0
 				advancePx: advancePx
-				coverage: []
+				coverage: ws.coverage
 			})
 		}
 		if width > self.maxBitmapPx || height > self.maxBitmapPx {
 			return .Err(FontError.New(.TooLarge, "font: glyph bitmap exceeds maxGlyphBitmapPx"))
 		}
-		FlattenRawContoursInto(raw.contours, scale, RASTER_FLATTEN_TOLERANCE, ws.flatPts, ws.contourLens)
+		FlattenFlatContoursInto(
+			ws.glyfPts,
+			ws.glyfContourLens,
+			scale,
+			RASTER_FLATTEN_TOLERANCE,
+			ws.flatPts,
+			ws.contourLens,
+		)
 		RasterFillCoverageInto(var ws, left, top, width, height, var out)
+		ws.coverage.Clear()
 		.Ok(GlyphBitmap{
 			width: width
 			height: height
 			left: left
 			top: top
 			advancePx: advancePx
-			coverage: []
+			coverage: ws.coverage
 		})
 	}
 
