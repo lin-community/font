@@ -141,18 +141,22 @@ fun ParseCmapTables(data: Slice[U8], cmapStart: I64, cmapLength: I64) -> CmapTab
 		return .Err(CmapBad("cmap encoding record count out of bounds"))
 	}
 
-	var cand12Off: I64 = -1
-	var cand4Enc1Off: I64 = -1
-	var cand4Enc0Off: I64 = -1
+	var cand12WinOff: I64 = -1
+	var cand12UniOff: I64 = -1
+	var cand4Win1Off: I64 = -1
+	var cand4UniOff: I64 = -1
+	var cand4Win0Off: I64 = -1
 	var i: I64 = 0
 	for i < numTables {
 		let ro = cmapStart + 4 + i * 8
 		let platform = ReadU16At(data, ro)
 		let encoding = ReadU16At(data, ro + 2)
 		let relOff = ReadU32At(data, ro + 4)
-		let is12 = platform == 3 && encoding == 10
-		let is4 = platform == 3 && (encoding == 1 || encoding == 0)
-		if is12 || is4 {
+		let is12Win = platform == 3 && encoding == 10
+		let is12Uni = platform == 0 && (encoding == 4 || encoding == 6)
+		let is4Win = platform == 3 && (encoding == 1 || encoding == 0)
+		let is4Uni = platform == 0 && (encoding == 3 || encoding == 0 || encoding == 1 || encoding == 2)
+		if is12Win || is12Uni || is4Win || is4Uni {
 			let subOff = cmapStart + relOff
 			if relOff < 0 || subOff < 0 || subOff + 2 > tableEnd {
 				if subOff < 0 || subOff + 2 > data.Len() {
@@ -161,18 +165,24 @@ fun ParseCmapTables(data: Slice[U8], cmapStart: I64, cmapLength: I64) -> CmapTab
 				return .Err(CmapBad("cmap subtable offset out of bounds"))
 			}
 			let fmt = ReadU16At(data, subOff)
-			if is12 && fmt == 12 {
-				if cand12Off < 0 {
-					cand12Off = subOff
+			if fmt == 12 {
+				if is12Win && cand12WinOff < 0 {
+					cand12WinOff = subOff
+				} else if is12Uni && cand12UniOff < 0 {
+					cand12UniOff = subOff
 				}
-			} else if is4 && fmt == 4 {
-				if encoding == 1 {
-					if cand4Enc1Off < 0 {
-						cand4Enc1Off = subOff
+			} else if fmt == 4 {
+				if platform == 3 && encoding == 1 {
+					if cand4Win1Off < 0 {
+						cand4Win1Off = subOff
 					}
-				} else {
-					if cand4Enc0Off < 0 {
-						cand4Enc0Off = subOff
+				} else if is4Uni {
+					if cand4UniOff < 0 || encoding == 3 {
+						cand4UniOff = subOff
+					}
+				} else if platform == 3 && encoding == 0 {
+					if cand4Win0Off < 0 {
+						cand4Win0Off = subOff
 					}
 				}
 			}
@@ -185,14 +195,21 @@ fun ParseCmapTables(data: Slice[U8], cmapStart: I64, cmapLength: I64) -> CmapTab
 	var info4 = dummy
 	var has12 = false
 	var info12 = dummy
-	if cand12Off >= 0 {
-		info12 = try ValidateCmap12(data, cand12Off, tableEnd)
+	let chosen12 = if cand12WinOff >= 0 {
+		cand12WinOff
+	} else {
+		cand12UniOff
+	}
+	if chosen12 >= 0 {
+		info12 = try ValidateCmap12(data, chosen12, tableEnd)
 		has12 = true
 	}
-	let chosen4 = if cand4Enc1Off >= 0 {
-		cand4Enc1Off
+	let chosen4 = if cand4Win1Off >= 0 {
+		cand4Win1Off
+	} else if cand4UniOff >= 0 {
+		cand4UniOff
 	} else {
-		cand4Enc0Off
+		cand4Win0Off
 	}
 	if chosen4 >= 0 {
 		info4 = try ValidateCmap4(data, chosen4, tableEnd)

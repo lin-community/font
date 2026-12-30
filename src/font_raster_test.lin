@@ -1,0 +1,317 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestRasterizeGoldenHash(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let a16 = match font.RasterizeCodepoint('A' as U32, 16.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize A@16 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(a16.width, 11)
+	t.Equal(a16.height, 12)
+	t.Equal(a16.left, 0)
+	t.Equal(a16.top, 12)
+	t.Equal(a16.advancePx, 10)
+	t.Equal(a16.coverage.Len(), 11 * 12)
+	t.Equal(T_Fnv1a64Hex(a16.coverage), "18d2d914a1cbf9b6")
+
+	let a32 = match font.Rasterize(font.GlyphId('A' as U32), 32.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize A@32 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(a32.width, 21)
+	t.Equal(a32.height, 23)
+	t.Equal(a32.left, 0)
+	t.Equal(a32.top, 23)
+	t.Equal(a32.advancePx, 20)
+	t.Equal(a32.coverage.Len(), 21 * 23)
+	t.Equal(T_Fnv1a64Hex(a32.coverage), "d8be8398a4314866")
+}
+
+@Test
+fun TestRasterizeMultiContourGolden(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let b14 = match font.RasterizeCodepoint('B' as U32, 14.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize B@14 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(b14.width, 8)
+	t.Equal(b14.height, 10)
+	t.Equal(b14.left, 1)
+	t.Equal(b14.top, 10)
+	t.Equal(b14.advancePx, 9)
+	t.Equal(b14.coverage.Len(), 8 * 10)
+	t.Equal(T_Fnv1a64Hex(b14.coverage), "78dfbd764474365f")
+
+	let g29 = match font.RasterizeCodepoint('g' as U32, 29.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize g@29 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(g29.width, 15)
+	t.Equal(g29.height, 23)
+	t.Equal(g29.left, 1)
+	t.Equal(g29.top, 16)
+	t.Equal(g29.advancePx, 18)
+	t.Equal(g29.coverage.Len(), 15 * 23)
+	t.Equal(T_Fnv1a64Hex(g29.coverage), "3a9a5cc627012d2b")
+
+	let at13 = match font.RasterizeCodepoint('@' as U32, 13.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize @13 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(at13.width, 11)
+	t.Equal(at13.height, 12)
+	t.Equal(at13.left, 0)
+	t.Equal(at13.top, 10)
+	t.Equal(at13.advancePx, 12)
+	t.Equal(at13.coverage.Len(), 11 * 12)
+	t.Equal(T_Fnv1a64Hex(at13.coverage), "6255747ba0e1ed98")
+}
+
+@Test
+fun TestRasterizeEmptyGlyph(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	let sp16 = match font.RasterizeCodepoint(' ' as U32, 16.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize space@16 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sp16.width, 0)
+	t.Equal(sp16.height, 0)
+	t.Equal(sp16.left, 0)
+	t.Equal(sp16.top, 0)
+	t.Equal(sp16.advancePx, 4)
+	t.Equal(sp16.coverage.Len(), 0)
+	let sp32 = match font.Rasterize(font.GlyphId(' ' as U32), 32.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize space@32 failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sp32.width, 0)
+	t.Equal(sp32.height, 0)
+	t.Equal(sp32.advancePx, 8)
+	t.Equal(sp32.coverage.Len(), 0)
+}
+
+@Test
+fun TestRasterizeTooLarge(t: ^testing.Test) {
+	let data = T_LoadTestFont(t)
+	let small = match Font.Parse(data, FontOptions{ maxGlyphBitmapPx: 8 }) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Parse with maxGlyphBitmapPx=8 failed: " + e.ToString())
+			return
+		}
+	}
+	T_AssertRasterErr(t, small, fontIdA(), 100.0, .TooLarge, "A@100 with max 8")
+	T_AssertRasterErr(t, small, fontIdA(), 32.0, .TooLarge, "A@32 with max 8")
+
+	// Invalid FontOptions.
+	T_AssertParseErr(t, data, FontOptions{ maxGlyphBitmapPx: 0 }, .InvalidConfig, "maxGlyphBitmapPx=0")
+	T_AssertParseErr(t, data, FontOptions{ maxGlyphBitmapPx: 5000 }, .InvalidConfig, "maxGlyphBitmapPx too large")
+	T_AssertParseErr(t, data, FontOptions{ unitsPerEmHint: 999 }, .InvalidConfig, "unitsPerEmHint mismatch")
+
+	// Invalid emPx.
+	let font = match Font.Parse(data, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Font.Parse failed: " + e.ToString())
+			return
+		}
+	}
+	T_AssertRasterErr(t, font, fontIdA(), 0.0, .InvalidConfig, "emPx=0")
+	T_AssertRasterErr(t, font, fontIdA(), -4.0, .InvalidConfig, "emPx negative")
+}
+
+fun fontIdA() -> U32 {
+	36u32
+}
+
+@Test
+fun TestFontParseRejects(t: ^testing.Test) {
+	let opts = FontOptions{}
+	// Empty input.
+	T_AssertParseErr(t, [], opts, .Truncated, "empty data")
+
+	let base = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(10, 10, 50, 50)])
+	match Font.Parse(base, opts) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("baseline synthetic font should parse: " + e.ToString())
+	}
+
+	// Bad magic.
+	let badMagic = T_CloneBytes(base)
+	T_WriteU32(badMagic, 0, 0xDEADBEEF)
+	T_AssertParseErr(t, badMagic, opts, .BadMagic, "bad magic")
+
+	// Truncated head (directory length says 20 < 54).
+	let truncHead = T_CloneBytes(base)
+	let headRec = T_FindTableRecord(truncHead, "head")
+	t.Assert(headRec >= 0, "head table record must exist")
+	T_WriteU32(truncHead, headRec + 12, 20)
+	T_AssertParseErr(t, truncHead, opts, .Truncated, "truncated head")
+
+	// Missing cmap (rename tag so directory no longer contains cmap).
+	let missingCmap = T_CloneBytes(base)
+	let cmapRec = T_FindTableRecord(missingCmap, "cmap")
+	t.Assert(cmapRec >= 0, "cmap table record must exist")
+	T_WriteU32(missingCmap, cmapRec, 0x786D6370)
+	T_AssertParseErr(t, missingCmap, opts, .UnsupportedTable, "missing cmap")
+
+	// Bad cmap subtable offset (points at end of cmap table, within file).
+	let badCmap = T_CloneBytes(base)
+	let cmapRec2 = T_FindTableRecord(badCmap, "cmap")
+	let cmapOff = T_ReadU32(badCmap, cmapRec2 + 8)
+	let cmapLen = T_ReadU32(badCmap, cmapRec2 + 12)
+	T_WriteU32(badCmap, cmapOff + 8, cmapLen)
+	T_AssertParseErr(t, badCmap, opts, .BadCmap, "bad cmap offset")
+
+	// loca out of bounds.
+	let badLoca = T_CloneBytes(base)
+	let locaRec = T_FindTableRecord(badLoca, "loca")
+	t.Assert(locaRec >= 0, "loca table record must exist")
+	let locaOff = T_ReadU32(badLoca, locaRec + 8)
+	T_WriteU32(badLoca, locaOff, 0x00100000)
+	T_AssertParseErr(t, badLoca, opts, .Truncated, "loca out of bounds")
+
+	// Composite cycle: glyph 1 -> glyph 2 -> glyph 1.
+	let cycleData = T_BuildSyntheticFont([
+		T_SimpleSquare(0, 0, 100, 100),
+		T_BuildCompositeGlyph([.(2, 0, 0)]),
+		T_BuildCompositeGlyph([.(1, 0, 0)]),
+	])
+	let cycleFont = match Font.Parse(cycleData, opts) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("cycle font should parse structurally: " + e.ToString())
+			return
+		}
+	}
+	T_AssertOutlineErr(t, cycleFont, 1u32, .BadComposite, "composite cycle")
+	T_AssertRasterErr(t, cycleFont, 1u32, 16.0, .BadComposite, "composite cycle raster")
+
+	// Truncated/malformed sample file in testdata.
+	let malformed = T_LoadBytes("testdata/malformed.ttf")
+	t.Assert(malformed.Len() > 0, "testdata/malformed.ttf missing")
+	T_AssertParseErr(t, malformed, opts, .Truncated, "malformed sample")
+}
+
+@Test
+fun TestFontOptionsDefaultsBackwardCompat(t: ^testing.Test) {
+	let defaults = FontOptions{}
+	t.Equal(defaults.unitsPerEmHint, 0)
+	t.Equal(defaults.maxGlyphBitmapPx, 512)
+	let explicit = FontOptions{ unitsPerEmHint: 1000; maxGlyphBitmapPx: 256 }
+	t.Equal(explicit.unitsPerEmHint, 1000)
+	t.Equal(explicit.maxGlyphBitmapPx, 256)
+	let data = T_LoadTestFont(t)
+	let font = match Font.Parse(data, explicit) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Parse with explicit FontOptions failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(font.UnitsPerEm(), 1000)
+}
+
+@Test
+fun TestSyntheticCmap4BoundaryLookup(t: ^testing.Test) {
+	let synth = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(10, 10, 50, 50)])
+	let sf = match Font.Parse(synth, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("synthetic Parse failed: " + e.ToString())
+			return
+		}
+	}
+	// Segment is exactly ['A'..'A'] plus the 0xFFFF sentinel: exercise binary-search
+	// boundaries for below/at/above a segment, unmapped gaps, and non-BMP code points.
+	t.Equal(sf.GlyphId(64u32), 0u32)
+	t.Equal(sf.GlyphId(65u32), 1u32)
+	t.Equal(sf.GlyphId(66u32), 0u32)
+	t.Equal(sf.GlyphId(0xFFFFu32), 0u32)
+	t.Equal(sf.GlyphId(0x10000u32), 0u32)
+}
+
+@Test
+fun TestFontFuzzNoPanic(t: ^testing.Test) {
+	let base = T_LoadTestFont(t)
+	let opts = FontOptions{}
+	let len = base.Len()
+	let mutated = T_CloneBytes(base)
+	var state: U64 = 0x123456789ABCDEFu64
+	var i: I64 = 0
+	for i < 1000 {
+		if i % 2 == 0 {
+			let r = T_NextRand(var state)
+			let cut = 1 + (r % len as U64) as I64
+			let trunc: List[U8] = []
+			var j: I64 = 0
+			for j < cut {
+				trunc.Push(base[j])
+				j += 1
+			}
+			match Font.Parse(trunc, opts) {
+				.Ok(f) => T_TryParseAndRaster(f)
+				.Err(_) => {}
+			}
+		} else {
+			let r1 = T_NextRand(var state)
+			let r2 = T_NextRand(var state)
+			let idx = (r1 % len as U64) as I64
+			let flip = (r2 % 256u64) as I64
+			let old = mutated[idx]
+			mutated[idx] = ((old as I64) ^ flip) as U8
+			match Font.Parse(mutated, opts) {
+				.Ok(f) => T_TryParseAndRaster(f)
+				.Err(_) => {}
+			}
+			mutated[idx] = old
+		}
+		i += 1
+	}
+	t.Assert(true, "1000 mutated Parse/Rasterize iterations completed without panic")
+}

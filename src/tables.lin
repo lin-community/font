@@ -127,18 +127,19 @@ fun HasRecord(rec: TableRecord) -> Bool {
 	rec.offset >= 0
 }
 
-/// Reads and bounds-validates the sfnt table directory.
-fun ParseTableDirectory(data: Slice[U8]) -> FontTables ! FontError {
+/// Reads and bounds-validates the sfnt table directory starting at `dirOffset`
+/// (with table record offsets relative to file byte 0, per OpenType/TTC specification).
+fun ParseTableDirectoryAt(data: Slice[U8], dirOffset: I64) -> FontTables ! FontError {
 	let dataLen = data.Len()
-	if dataLen < 12 {
+	if dirOffset < 0 || dirOffset + 12 > dataLen {
 		return .Err(FontError.New(.Truncated, "font: data shorter than sfnt header"))
 	}
-	let magic = ReadU32At(data, 0)
+	let magic = ReadU32At(data, dirOffset)
 	if magic != MAGIC_TTF && magic != MAGIC_TRUE {
 		return .Err(FontError.New(.BadMagic, "font: unsupported sfnt magic"))
 	}
-	let numTables = ReadU16At(data, 4)
-	if numTables < 0 || 12 + numTables * 16 > dataLen {
+	let numTables = ReadU16At(data, dirOffset + 4)
+	if numTables < 0 || dirOffset + 12 + numTables * 16 > dataLen {
 		return .Err(FontError.New(.Truncated, "font: table directory truncated"))
 	}
 
@@ -153,7 +154,7 @@ fun ParseTableDirectory(data: Slice[U8]) -> FontTables ! FontError {
 
 	var i: I64 = 0
 	for i < numTables {
-		let recOff = 12 + i * 16
+		let recOff = dirOffset + 12 + i * 16
 		let tag = ReadU32At(data, recOff)
 		let off = ReadU32At(data, recOff + 8)
 		let len = ReadU32At(data, recOff + 12)
@@ -189,6 +190,12 @@ fun ParseTableDirectory(data: Slice[U8]) -> FontTables ! FontError {
 		glyf: glyf
 		name: name
 	})
+}
+
+/// Reads and bounds-validates the sfnt table directory (face 0 for `.ttc` collections).
+fun ParseTableDirectory(data: Slice[U8]) -> FontTables ! FontError {
+	let off = try ParseCollectionFaceOffset(data, 0)
+	ParseTableDirectoryAt(data, off)
 }
 
 struct ParsedHead {
@@ -362,9 +369,11 @@ fun ParseNameTable(data: Slice[U8], rec: TableRecord) -> struct(String, String) 
 	var familyStart: I64 = -1
 	var familyLen: I64 = 0
 	var familyScore: I64 = 0
+	var familyMac = false
 	var styleStart: I64 = -1
 	var styleLen: I64 = 0
 	var styleScore: I64 = 0
+	var styleMac = false
 
 	var i: I64 = 0
 	for i < count {
@@ -373,11 +382,14 @@ fun ParseNameTable(data: Slice[U8], rec: TableRecord) -> struct(String, String) 
 			break
 		}
 		let platform = ReadU16At(data, ro)
+		let encoding = ReadU16At(data, ro + 2)
 		let language = ReadU16At(data, ro + 4)
 		let nameId = ReadU16At(data, ro + 6)
 		let strLen = ReadU16At(data, ro + 8)
 		let strOff = ReadU16At(data, ro + 10)
-		if (platform == 3 || platform == 0) && (nameId == 1 || nameId == 2) && strLen > 0 && strLen % 2 == 0 {
+		let isUtf16 = (platform == 3 || platform == 0) && strLen > 0 && strLen % 2 == 0
+		let isMac = platform == 1 && encoding == 0 && strLen > 0
+		if (isUtf16 || isMac) && (nameId == 1 || nameId == 2) {
 			let strStart = tableStart + stringOffset + strOff
 			if strStart >= tableStart && strStart <= tableEnd &&
 					strLen <= tableEnd - strStart && strLen <= data.Len() - strStart {
@@ -385,29 +397,41 @@ fun ParseNameTable(data: Slice[U8], rec: TableRecord) -> struct(String, String) 
 					4
 				} else if platform == 3 {
 					3
-				} else {
+				} else if platform == 0 {
 					2
+				} else {
+					1
 				}
 				if nameId == 1 && score > familyScore {
 					familyStart = strStart
 					familyLen = strLen
 					familyScore = score
+					familyMac = isMac
 				} else if nameId == 2 && score > styleScore {
 					styleStart = strStart
 					styleLen = strLen
 					styleScore = score
+					styleMac = isMac
 				}
 			}
 		}
 		i += 1
 	}
 	let family = if familyStart >= 0 {
-		DecodeUtf16Be(data, familyStart, familyLen)
+		if familyMac {
+			DecodeMacRoman(data, familyStart, familyLen)
+		} else {
+			DecodeUtf16Be(data, familyStart, familyLen)
+		}
 	} else {
 		""
 	}
 	let style = if styleStart >= 0 {
-		DecodeUtf16Be(data, styleStart, styleLen)
+		if styleMac {
+			DecodeMacRoman(data, styleStart, styleLen)
+		} else {
+			DecodeUtf16Be(data, styleStart, styleLen)
+		}
 	} else {
 		""
 	}

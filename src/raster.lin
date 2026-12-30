@@ -1,7 +1,8 @@
-//! Scanline nonzero-winding polygon rasterizer with 4x4 subpixel coverage for glyph outlines.
+//! Scanline nonzero-winding polygon rasterizer with 256-level analytic signed-area coverage
+//! for glyph outlines.
 //!
-//! 100% safe pure Lin (`0 unsafe`); no `core.math.Sqrt` is used — only basic floating-point
-//! arithmetic and truncating conversions are needed.
+//! 100% safe pure Lin (`0 unsafe`), `@NoGC` inner math, zero steady-state heap allocations in
+//! `RasterizeGlyphInto`; integrates exact trapezoidal pixel areas per scanline row.
 
 @Inline
 @NoGC
@@ -27,29 +28,25 @@ fun RoundToI64(v: F64) -> I64 {
 	}
 }
 
-/// `.rodata` lookup table for `round(hits * 255 / 16)` (`hits` in `0..=16`).
-const COVERAGE_TABLE: Slice[U8] = [
-	0u8, 16u8, 32u8, 48u8, 64u8, 80u8, 96u8, 112u8, 128u8, 143u8, 159u8, 175u8, 191u8, 207u8, 223u8,
-	239u8, 255u8,
-]
-
+/// Converts a signed analytic pixel area to an 8-bit nonzero-winding coverage byte (`0..=255`).
 @Inline
 @NoGC
-fun CoverageFromHits(hits: I64) -> U8 {
-	let h = if hits < 0 {
-		0
-	} else if hits > 16 {
-		16
-	} else {
-		hits
+fun CoverageFromArea(area: F64) -> U8 {
+	let a = if area < 0.0 { -area } else { area }
+	if !(a > 0.0) {
+		return 0u8
 	}
-	COVERAGE_TABLE[h]
-}
-
-@Inline
-@NoGC
-fun SubpixelCenterX(left: I64, subIdx: I64) -> F64 {
-	left as F64 + subIdx as F64 * 0.25 + 0.125
+	if a >= 1.0 {
+		return 255u8
+	}
+	let v = (a * 255.0 + 0.5) as I64
+	if v < 0 {
+		0u8
+	} else if v > 255 {
+		255u8
+	} else {
+		v as U8
+	}
 }
 
 const MAX_WORKSPACE_EDGES: I64 = 65536
@@ -72,26 +69,15 @@ struct RasterEdge {
 	yLo: F64
 	yHi: F64
 	slope: F64
-	dir: I64
-}
-
-struct RasterIntersection {
-	x: F64
-	dir: I64
-}
-
-struct RasterInterval {
-	start: F64
-	end: F64
+	dir: F64
 }
 
 /// Caller-owned reusable scratch workspace for zero-steady-state-allocation glyph rasterization.
 /// Not shared across threads; create one instance per rendering thread/worker.
 pub struct RasterWorkspace {
 	edges: List[RasterEdge]
-	xs: List[RasterIntersection]
-	intervals: List[RasterInterval]
-	rowHits: List[I64]
+	rowArea: List[F64]
+	rowCover: List[F64]
 	flatPts: List[struct(F64, F64)]
 	contourLens: List[I64]
 	// Optional reusable output coverage buffer helper used by callers via `RasterizeGlyphInto`.
@@ -110,9 +96,8 @@ def RasterWorkspace {
 	pub fun New() -> RasterWorkspace {
 		RasterWorkspace{
 			edges: []
-			xs: []
-			intervals: []
-			rowHits: []
+			rowArea: []
+			rowCover: []
 			flatPts: []
 			contourLens: []
 			coverage: []
@@ -130,14 +115,12 @@ def RasterWorkspace {
 	pub fun WithCapacity(maxEdges: I64, maxWidth: I64) -> RasterWorkspace {
 		let eCap = ClampRange(maxEdges, 0, MAX_WORKSPACE_EDGES)
 		let wCap = ClampRange(maxWidth, 0, MAX_WORKSPACE_WIDTH)
-		let iCap = if eCap > 0 { eCap / 2 + 1 } else { 0 }
 		let cCap = if eCap > 0 { 16 } else { 0 }
 		let gCap = if eCap > 0 { eCap } else { 0 }
 		RasterWorkspace{
 			edges: List[RasterEdge].WithCapacity(eCap)
-			xs: List[RasterIntersection].WithCapacity(eCap)
-			intervals: List[RasterInterval].WithCapacity(iCap)
-			rowHits: List[I64].WithCapacity(wCap)
+			rowArea: List[F64].WithCapacity(wCap)
+			rowCover: List[F64].WithCapacity(wCap)
 			flatPts: List[struct(F64, F64)].WithCapacity(eCap)
 			contourLens: List[I64].WithCapacity(cCap)
 			coverage: List[U8].WithCapacity(0)
@@ -153,9 +136,8 @@ def RasterWorkspace {
 	/// Releases accumulated scratch contents while preserving allocated capacity.
 	pub fun Clear(var self) {
 		self.edges.Clear()
-		self.xs.Clear()
-		self.intervals.Clear()
-		self.rowHits.Clear()
+		self.rowArea.Clear()
+		self.rowCover.Clear()
 		self.flatPts.Clear()
 		self.contourLens.Clear()
 		self.coverage.Clear()
@@ -222,132 +204,87 @@ fun SortEdgesByYHiDesc(edges: List[RasterEdge]) {
 	}
 }
 
-fun SiftDownIntersections(xs: List[RasterIntersection], rootInit: I64, end: I64) {
-	var root = rootInit
-	for root * 2 + 1 < end {
-		var child = root * 2 + 1
-		if child + 1 < end && xs[child].x < xs[child + 1].x {
-			child += 1
-		}
-		if xs[root].x < xs[child].x {
-			let tmp = xs[root]
-			xs[root] = xs[child]
-			xs[child] = tmp
-			root = child
-		} else {
+/// Integrates exact trapezoidal signed area for one clipped edge segment over `[cy0, cy1]`
+/// inside the current scanline row into `rowArea` and `rowCover`.
+@Inline
+fun AccumulateAnalyticSegment(
+	rowArea: List[F64],
+	rowCover: List[F64],
+	leftF: F64,
+	width: I64,
+	widthF: F64,
+	xA: F64,
+	xB: F64,
+	dy: F64,
+	dir: F64,
+) {
+	let fx0 = if xA <= xB { xA - leftF } else { xB - leftF }
+	let fx1 = if xA <= xB { xB - leftF } else { xA - leftF }
+	let signedDy = dir * dy
+	if fx1 <= 0.0 {
+		rowCover[0] = rowCover[0] + signedDy
+		return
+	}
+	if fx0 >= widthF {
+		return
+	}
+	let dx = fx1 - fx0
+	if dx <= 1e-9 {
+		let xMid = 0.5 * (fx0 + fx1)
+		if xMid <= 0.0 {
+			rowCover[0] = rowCover[0] + signedDy
 			return
 		}
-	}
-}
-
-/// Sorts scanline intersections in ascending `x` order using fast paths for small counts and heapsort otherwise.
-fun SortIntersections(xs: List[RasterIntersection]) {
-	let n = xs.Len()
-	if n <= 1 {
-		return
-	}
-	if n == 2 {
-		if xs[0].x > xs[1].x {
-			let tmp = xs[0]
-			xs[0] = xs[1]
-			xs[1] = tmp
+		if xMid >= widthF {
+			return
+		}
+		var col = FloorToI64(xMid)
+		if col < 0 {
+			col = 0
+		} else if col >= width {
+			col = width - 1
+		}
+		rowArea[col] = rowArea[col] + signedDy * ((col + 1) as F64 - xMid)
+		if col + 1 < width {
+			rowCover[col + 1] = rowCover[col + 1] + signedDy
 		}
 		return
 	}
-	if n <= 16 {
-		var i: I64 = 1
-		for i < n {
-			let key = xs[i]
-			var j = i
-			for j > 0 && xs[j - 1].x > key.x {
-				xs[j] = xs[j - 1]
-				j -= 1
+	let invDx = dy / dx
+	var curX = fx0
+	var curCol: I64 = 0
+	if curX < 0.0 {
+		rowCover[0] = rowCover[0] + dir * ((0.0 - curX) * invDx)
+		curX = 0.0
+		curCol = 0
+	} else {
+		curCol = FloorToI64(curX)
+		if curCol < 0 {
+			curCol = 0
+		}
+	}
+	for curCol < width && curX < fx1 {
+		let colEnd = (curCol + 1) as F64
+		let nextX = if fx1 < colEnd { fx1 } else { colEnd }
+		if nextX > curX {
+			let segSigned = dir * ((nextX - curX) * invDx)
+			rowArea[curCol] = rowArea[curCol] + segSigned * (colEnd - 0.5 * (curX + nextX))
+			if curCol + 1 < width {
+				rowCover[curCol + 1] = rowCover[curCol + 1] + segSigned
 			}
-			xs[j] = key
-			i += 1
+			curX = nextX
 		}
-		return
+		curCol += 1
 	}
-	var start = n / 2 - 1
-	for start >= 0 {
-		SiftDownIntersections(xs, start, n)
-		start -= 1
-	}
-	var end = n - 1
-	for end > 0 {
-		let tmp = xs[0]
-		xs[0] = xs[end]
-		xs[end] = tmp
-		SiftDownIntersections(xs, 0, end)
-		end -= 1
-	}
-}
-
-/// Accumulates exact 4x horizontal subpixel coverage for one nonzero-winding interval `[startX, endX)`.
-@Inline
-fun AccumulateSpanHits(rowHits: List[I64], left: I64, maxSub: I64, startX: F64, endX: F64) {
-	let leftF = left as F64
-	let relStart = startX - leftF
-	let relEnd = endX - leftF
-	if relEnd <= 0.125 {
-		return
-	}
-	let maxSubF = maxSub as F64
-	if relStart * 4.0 - 0.5 > maxSubF {
-		return
-	}
-	var p0 = CeilToI64(relStart * 4.0 - 0.5)
-	if p0 < 0 {
-		p0 = 0
-	} else if p0 > maxSub {
-		p0 = maxSub
-	}
-	for p0 > 0 && SubpixelCenterX(left, p0 - 1) >= startX {
-		p0 -= 1
-	}
-	for p0 < maxSub && SubpixelCenterX(left, p0) < startX {
-		p0 += 1
-	}
-	var p1 = CeilToI64(relEnd * 4.0 - 0.5)
-	if p1 < 0 {
-		p1 = 0
-	} else if p1 > maxSub {
-		p1 = maxSub
-	}
-	for p1 > p0 && SubpixelCenterX(left, p1 - 1) >= endX {
-		p1 -= 1
-	}
-	for p1 < maxSub && SubpixelCenterX(left, p1) < endX {
-		p1 += 1
-	}
-	if p0 >= p1 {
-		return
-	}
-	let c0 = p0 >> 2
-	let r0 = p0 & 3
-	let c1 = (p1 - 1) >> 2
-	let r1 = p1 - 1 & 3
-	if c0 == c1 {
-		rowHits[c0] = rowHits[c0] + (p1 - p0)
-		return
-	}
-	rowHits[c0] = rowHits[c0] + (4 - r0)
-	var col = c0 + 1
-	for col < c1 {
-		rowHits[col] = rowHits[col] + 4
-		col += 1
-	}
-	rowHits[c1] = rowHits[c1] + (r1 + 1)
 }
 
 /// Rasterizes flattened contours stored in `ws.flatPts` / `ws.contourLens` into caller-owned `out`.
 ///
 /// `top` is the distance from the baseline up to the top bitmap edge (font pixels, y up).
-/// Pixel rows are processed top-to-bottom (`0..height`) so sub-scanline `y` decreases
-/// monotonically for active-edge sweeping and output bytes append sequentially with zero `unsafe`.
-/// Four horizontal sub-scanlines are sampled at `y + (j + 0.5) / 4` with edges treated as
-/// half-open `[minY, maxY)`; intersections are sorted by x, nonzero winding intervals are
-/// derived, and exact 4x subpixel hits are accumulated via span-fill.
+/// Pixel rows are processed top-to-bottom (`0..height`) so active edges sweep monotonically
+/// downward. Each active edge segment clipped to `[yBot, yTop]` integrates its exact signed
+/// trapezoidal coverage across touched pixel columns, producing smooth 256-level analytic AA
+/// with zero `unsafe` and zero steady-state heap allocations.
 ///
 /// Caller must validate `width > 0`, `height > 0`, and `width * height` against safe limits
 /// before calling.
@@ -383,7 +320,7 @@ fun RasterFillCoverageInto(var ws: RasterWorkspace, left: I64, top: I64, width: 
 						yLo: y0
 						yHi: y1
 						slope: (x1 - x0) / (y1 - y0)
-						dir: 1
+						dir: 1.0
 					})
 				} else if y1 < y0 {
 					ws.edges.Push(RasterEdge{
@@ -392,7 +329,7 @@ fun RasterFillCoverageInto(var ws: RasterWorkspace, left: I64, top: I64, width: 
 						yLo: y1
 						yHi: y0
 						slope: (x1 - x0) / (y1 - y0)
-						dir: -1
+						dir: -1.0
 					})
 				}
 				e += 1
@@ -411,18 +348,23 @@ fun RasterFillCoverageInto(var ws: RasterWorkspace, left: I64, top: I64, width: 
 	}
 
 	SortEdgesByYHiDesc(ws.edges)
-	ws.xs.Clear()
-	ws.xs.Reserve(nEdges)
-	if ws.rowHits.Len() < width {
-		ws.rowHits.Reserve(width - ws.rowHits.Len())
-		for ws.rowHits.Len() < width {
-			ws.rowHits.Push(0)
+	if ws.rowArea.Len() < width {
+		ws.rowArea.Reserve(width - ws.rowArea.Len())
+		for ws.rowArea.Len() < width {
+			ws.rowArea.Push(0.0)
+		}
+	}
+	if ws.rowCover.Len() < width {
+		ws.rowCover.Reserve(width - ws.rowCover.Len())
+		for ws.rowCover.Len() < width {
+			ws.rowCover.Push(0.0)
 		}
 	}
 	let edges = ws.edges
-	let xs = ws.xs
-	let rowHits = ws.rowHits
-	let maxSub = width * 4
+	let rowArea = ws.rowArea
+	let rowCover = ws.rowCover
+	let leftF = left as F64
+	let widthF = width as F64
 
 	var activeStart: I64 = 0
 	var edgeEnd: I64 = 0
@@ -430,64 +372,40 @@ fun RasterFillCoverageInto(var ws: RasterWorkspace, left: I64, top: I64, width: 
 	for row < height {
 		var c0: I64 = 0
 		for c0 < width {
-			rowHits[c0] = 0
+			rowArea[c0] = 0.0
+			rowCover[c0] = 0.0
 			c0 += 1
 		}
-		let baseY = (top - row - 1) as F64
-		var j: I64 = 3
-		for j >= 0 {
-			let y = baseY + j as F64 * 0.25 + 0.125
-			for edgeEnd < nEdges && edges[edgeEnd].yHi > y {
-				edgeEnd += 1
-			}
-			xs.Clear()
-			var ei = activeStart
-			for ei < edgeEnd {
-				let edge = edges[ei]
-				if y < edge.yLo {
-					edges[ei] = edges[activeStart]
-					edges[activeStart] = edge
-					activeStart += 1
-				} else {
-					let x = edge.x0 + (y - edge.y0) * edge.slope
-					xs.Push(RasterIntersection{ x: x; dir: edge.dir })
-				}
-				ei += 1
-			}
-
-			let nI = xs.Len()
-			if nI >= 2 {
-				SortIntersections(xs)
-				var winding: I64 = 0
-				var startX: F64 = 0.0
-				var k: I64 = 0
-				for k < nI {
-					let x = xs[k].x
-					var dsum: I64 = 0
-					var kk = k
-					for kk < nI {
-						if xs[kk].x != x {
-							break
-						}
-						dsum += xs[kk].dir
-						kk += 1
-					}
-					k = kk
-					let prev = winding
-					winding += dsum
-					if prev == 0 && winding != 0 {
-						startX = x
-					} else if prev != 0 && winding == 0 {
-						AccumulateSpanHits(rowHits, left, maxSub, startX, x)
-					}
+		let yTop = (top - row) as F64
+		let yBot = yTop - 1.0
+		for edgeEnd < nEdges && edges[edgeEnd].yHi > yBot {
+			edgeEnd += 1
+		}
+		var ei = activeStart
+		for ei < edgeEnd {
+			let edge = edges[ei]
+			if edge.yLo >= yTop {
+				edges[ei] = edges[activeStart]
+				edges[activeStart] = edge
+				activeStart += 1
+			} else {
+				let cy0 = if edge.yLo > yBot { edge.yLo } else { yBot }
+				let cy1 = if edge.yHi < yTop { edge.yHi } else { yTop }
+				let dy = cy1 - cy0
+				if dy > 0.0 {
+					let xA = edge.x0 + (cy0 - edge.y0) * edge.slope
+					let xB = edge.x0 + (cy1 - edge.y0) * edge.slope
+					AccumulateAnalyticSegment(rowArea, rowCover, leftF, width, widthF, xA, xB, dy, edge.dir)
 				}
 			}
-			j -= 1
+			ei += 1
 		}
 
+		var runningCover = 0.0
 		var c: I64 = 0
 		for c < width {
-			out.Push(CoverageFromHits(rowHits[c]))
+			runningCover += rowCover[c]
+			out.Push(CoverageFromArea(runningCover + rowArea[c]))
 			c += 1
 		}
 		row += 1

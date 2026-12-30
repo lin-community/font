@@ -1,14 +1,90 @@
-//! Pure-Lin TrueType (`glyf`/`loca`) font parser and anti-aliased glyph rasterizer.
+//! Pure-Lin TrueType (`glyf`/`loca`) font parser and 256-level analytic anti-aliased
+//! glyph rasterizer.
 //!
-//! Scope: TrueType outlines only (sfnt `0x00010000` / `'true'`), simple and composite
-//! `glyf` glyphs, `cmap` format 4 (BMP) and 12 (full Unicode), and the `head`, `hhea`,
-//! `hmtx`, `maxp`, `loca`, `glyf`, `cmap`, and optional `name` tables. No CFF/OTF, shaping
-//! (GSUB/GPOS), BiDi, color fonts, variable fonts, or SDF rendering.
+//! Scope: TrueType outlines (sfnt `0x00010000` / `'true'`) and TrueType Collections (`.ttc` /
+//! `'ttcf'`), simple and composite `glyf` glyphs, `cmap` format 4 (BMP) and 12 (full Unicode),
+//! and the `head`, `hhea`, `hmtx`, `maxp`, `loca`, `glyf`, `cmap`, and optional `name` tables.
+//! No CFF/OTF, shaping (GSUB/GPOS), BiDi, color fonts, variable fonts, or SDF rendering.
 
 const MAX_GLYPH_BITMAP_PX: I64 = 4096
 const MAX_EM_PX: F64 = 1000000.0
 const OUTLINE_FLATTEN_TOLERANCE: F64 = 0.25
 const RASTER_FLATTEN_TOLERANCE: F64 = 0.25
+
+fun CloneSliceBytes(data: Slice[U8]) -> List[U8] {
+	let owned = List[U8].WithCapacity(data.Len())
+	if data.Len() > 0 {
+		owned.AppendSlice(data)
+	}
+	owned
+}
+
+fun ParseFaceAtOffset(data: List[U8], dirOffset: I64, opts: FontOptions) -> Font ! FontError {
+	if opts.maxGlyphBitmapPx < 1 || opts.maxGlyphBitmapPx > MAX_GLYPH_BITMAP_PX {
+		return .Err(FontError.New(.InvalidConfig, "font: maxGlyphBitmapPx must be in 1..=4096"))
+	}
+	if opts.unitsPerEmHint < 0 || opts.unitsPerEmHint > 16384 {
+		return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint must be in 0..=16384"))
+	}
+	let bytes = data.AsSlice()
+	let tables = try ParseTableDirectoryAt(bytes, dirOffset)
+	if !HasRecord(tables.head) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing head table"))
+	}
+	if !HasRecord(tables.hhea) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing hhea table"))
+	}
+	if !HasRecord(tables.hmtx) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing hmtx table"))
+	}
+	if !HasRecord(tables.maxp) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing maxp table"))
+	}
+	if !HasRecord(tables.cmap) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing cmap table"))
+	}
+	if !HasRecord(tables.loca) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing loca table"))
+	}
+	if !HasRecord(tables.glyf) {
+		return .Err(FontError.New(.UnsupportedTable, "font: missing glyf table"))
+	}
+
+	let head = try ParseHead(bytes, tables.head)
+	if opts.unitsPerEmHint != 0 && opts.unitsPerEmHint != head.unitsPerEm {
+		return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint does not match head.unitsPerEm"))
+	}
+	let hhea = try ParseHhea(bytes, tables.hhea)
+	let maxp = try ParseMaxp(bytes, tables.maxp)
+	try ValidateHmtx(bytes, tables.hmtx, hhea.numberOfHMetrics, maxp.numGlyphs)
+	let cmap = try ParseCmapTables(bytes, tables.cmap.offset, tables.cmap.length)
+	let glyf = GlyfSource{
+		data: bytes
+		locaOffset: tables.loca.offset
+		locaLength: tables.loca.length
+		glyfOffset: tables.glyf.offset
+		glyfLength: tables.glyf.length
+		locFormat: head.indexToLocFormat
+		numGlyphs: maxp.numGlyphs
+	}
+	try ValidateLoca(glyf)
+	let names = ParseNameTable(bytes, tables.name)
+	.Ok(Font{
+		data: data
+		maxBitmapPx: opts.maxGlyphBitmapPx
+		unitsPerEm: head.unitsPerEm
+		ascender: hhea.ascender
+		descender: hhea.descender
+		lineGap: hhea.lineGap
+		familyName: names.0
+		styleName: names.1
+		numGlyphs: maxp.numGlyphs
+		numberOfHMetrics: hhea.numberOfHMetrics
+		hmtxOffset: tables.hmtx.offset
+		glyf: glyf
+		cmap: cmap
+	})
+}
 
 /// Parsed, immutable TrueType font.
 ///
@@ -33,77 +109,75 @@ pub struct Font {
 }
 
 def Font {
-	/// Parses a TrueType font from `data`.
+	/// Parses a TrueType font (`.ttf`, or face 0 of a `.ttc` collection) from `data`.
 	///
-	/// Validates the sfnt magic (`0x00010000` or `'true'`), required tables
+	/// Validates the sfnt magic (`0x00010000`, `'true'`, or `'ttcf'`), required tables
 	/// (`head`/`hhea`/`hmtx`/`maxp`/`cmap`/`loca`/`glyf`), `loca` bounds, and the supported
 	/// `cmap` subtables. Whole-file checksums (including `head.checkSumAdjustment`) are not
 	/// verified. `opts.unitsPerEmHint`, when nonzero, must match `head.unitsPerEm`.
 	pub fun Parse(data: List[U8], opts: FontOptions) -> Font ! FontError {
-		if opts.maxGlyphBitmapPx < 1 || opts.maxGlyphBitmapPx > MAX_GLYPH_BITMAP_PX {
-			return .Err(FontError.New(.InvalidConfig, "font: maxGlyphBitmapPx must be in 1..=4096"))
-		}
-		if opts.unitsPerEmHint < 0 || opts.unitsPerEmHint > 16384 {
-			return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint must be in 0..=16384"))
-		}
-		let bytes = data.AsSlice()
-		let tables = try ParseTableDirectory(bytes)
-		if !HasRecord(tables.head) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing head table"))
-		}
-		if !HasRecord(tables.hhea) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing hhea table"))
-		}
-		if !HasRecord(tables.hmtx) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing hmtx table"))
-		}
-		if !HasRecord(tables.maxp) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing maxp table"))
-		}
-		if !HasRecord(tables.cmap) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing cmap table"))
-		}
-		if !HasRecord(tables.loca) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing loca table"))
-		}
-		if !HasRecord(tables.glyf) {
-			return .Err(FontError.New(.UnsupportedTable, "font: missing glyf table"))
-		}
+		let dirOffset = try ParseCollectionFaceOffset(data.AsSlice(), 0)
+		ParseFaceAtOffset(data, dirOffset, opts)
+	}
 
-		let head = try ParseHead(bytes, tables.head)
-		if opts.unitsPerEmHint != 0 && opts.unitsPerEmHint != head.unitsPerEm {
-			return .Err(FontError.New(.InvalidConfig, "font: unitsPerEmHint does not match head.unitsPerEm"))
+	/// Parses a TrueType font from a byte slice (`FontOptions{}` defaults).
+	/// Transparently loads face 0 when `data` is a `.ttc` TrueType Collection (`ttcf`).
+	pub fun FromBytes(data: Slice[U8]) -> Font ! FontError {
+		let dirOffset = try ParseCollectionFaceOffset(data, 0)
+		ParseFaceAtOffset(CloneSliceBytes(data), dirOffset, FontOptions{})
+	}
+
+	/// Returns the number of font faces in `data` (`1` for `.ttf`, `numFonts` for `.ttc`).
+	pub fun CollectionCount(data: Slice[U8]) -> I64 ! FontError {
+		ParseCollectionCount(data)
+	}
+
+	/// Parses face `index` (`0 <= index < CollectionCount(data)`) from a `.ttc` or `.ttf`.
+	pub fun FromCollectionIndex(data: Slice[U8], index: I64) -> Font ! FontError {
+		let dirOffset = try ParseCollectionFaceOffset(data, index)
+		ParseFaceAtOffset(CloneSliceBytes(data), dirOffset, FontOptions{})
+	}
+
+	/// Parses the first TrueType face in a `.ttc` (or `.ttf`) whose `name` table matches
+	/// `nameSubstr` (case-insensitive substring match, preferring a `Regular` face when
+	/// multiple weights match). Works cleanly for macOS `"PingFang SC"` / `"STHeiti"` and
+	/// Windows `"Microsoft YaHei"` collections.
+	pub fun FromCollectionByName(data: Slice[U8], nameSubstr: String) -> Font ! FontError {
+		if nameSubstr.Len() == 0 {
+			return .Err(FontError.New(.InvalidConfig, "font: empty collection name filter"))
 		}
-		let hhea = try ParseHhea(bytes, tables.hhea)
-		let maxp = try ParseMaxp(bytes, tables.maxp)
-		try ValidateHmtx(bytes, tables.hmtx, hhea.numberOfHMetrics, maxp.numGlyphs)
-		let cmap = try ParseCmapTables(bytes, tables.cmap.offset, tables.cmap.length)
-		let glyf = GlyfSource{
-			data: bytes
-			locaOffset: tables.loca.offset
-			locaLength: tables.loca.length
-			glyfOffset: tables.glyf.offset
-			glyfLength: tables.glyf.length
-			locFormat: head.indexToLocFormat
-			numGlyphs: maxp.numGlyphs
+		let count = try ParseCollectionCount(data)
+		var firstMatch: I64 = -1
+		var regularMatch: I64 = -1
+		var i: I64 = 0
+		for i < count {
+			let off = try ParseCollectionFaceOffset(data, i)
+			match ParseTableDirectoryAt(data, off) {
+				.Ok(tables) => {
+					let res = NameTableMatchesSubstr(data, tables.name, nameSubstr)
+					if res.0 {
+						if firstMatch < 0 {
+							firstMatch = i
+						}
+						if res.1 && regularMatch < 0 {
+							regularMatch = i
+							break
+						}
+					}
+				}
+				.Err(_) => {}
+			}
+			i += 1
 		}
-		try ValidateLoca(glyf)
-		let names = ParseNameTable(bytes, tables.name)
-		.Ok(Font{
-			data: data
-			maxBitmapPx: opts.maxGlyphBitmapPx
-			unitsPerEm: head.unitsPerEm
-			ascender: hhea.ascender
-			descender: hhea.descender
-			lineGap: hhea.lineGap
-			familyName: names.0
-			styleName: names.1
-			numGlyphs: maxp.numGlyphs
-			numberOfHMetrics: hhea.numberOfHMetrics
-			hmtxOffset: tables.hmtx.offset
-			glyf: glyf
-			cmap: cmap
-		})
+		let chosen = if regularMatch >= 0 {
+			regularMatch
+		} else {
+			firstMatch
+		}
+		if chosen < 0 {
+			return .Err(FontError.New(.InvalidConfig, "font: no collection face matches name: " + nameSubstr))
+		}
+		Font.FromCollectionIndex(data, chosen)
 	}
 
 	/// Font design units per em (`head.unitsPerEm`).
@@ -261,8 +335,8 @@ def Font {
 		})
 	}
 
-	/// Rasterizes `glyphId` at `emPx` pixels per em with scanline nonzero winding fill and
-	/// 4x4 subpixel coverage. Empty glyphs produce `0x0` bitmaps but keep their scaled advance.
+	/// Rasterizes `glyphId` at `emPx` pixels per em with 256-level analytic signed-area
+	/// nonzero-winding coverage. Empty glyphs produce `0x0` bitmaps but keep their scaled advance.
 	pub fun Rasterize(self, glyphId: U32, emPx: F64) -> GlyphBitmap ! FontError {
 		var ws = RasterWorkspace.New()
 		var out: List[U8] = []

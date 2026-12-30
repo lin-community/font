@@ -1,0 +1,500 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+fun T_BuildNameTableUtf16(family: String, style: String) -> List[U8] {
+	let out: List[U8] = []
+	let famBytes: List[U8] = []
+	var i: I64 = 0
+	for i < family.Len() {
+		famBytes.Push(0u8)
+		famBytes.Push(family.ByteAt(i))
+		i += 1
+	}
+	let styBytes: List[U8] = []
+	i = 0
+	for i < style.Len() {
+		styBytes.Push(0u8)
+		styBytes.Push(style.ByteAt(i))
+		i += 1
+	}
+	let full = family + " " + style
+	let fullBytes: List[U8] = []
+	i = 0
+	for i < full.Len() {
+		fullBytes.Push(0u8)
+		fullBytes.Push(full.ByteAt(i))
+		i += 1
+	}
+	// format 0, count 3, stringOffset 6 + 3*12 = 42
+	T_PushU16(out, 0)
+	T_PushU16(out, 3)
+	T_PushU16(out, 42)
+	// Record 0: nameID 1 (family)
+	T_PushU16(out, 3)
+	T_PushU16(out, 1)
+	T_PushU16(out, 0x0409)
+	T_PushU16(out, 1)
+	T_PushU16(out, famBytes.Len())
+	T_PushU16(out, 0)
+	// Record 1: nameID 2 (style)
+	T_PushU16(out, 3)
+	T_PushU16(out, 1)
+	T_PushU16(out, 0x0409)
+	T_PushU16(out, 2)
+	T_PushU16(out, styBytes.Len())
+	T_PushU16(out, famBytes.Len())
+	// Record 2: nameID 4 (full name)
+	T_PushU16(out, 3)
+	T_PushU16(out, 1)
+	T_PushU16(out, 0x0409)
+	T_PushU16(out, 4)
+	T_PushU16(out, fullBytes.Len())
+	T_PushU16(out, famBytes.Len() + styBytes.Len())
+	T_PushBytes(out, famBytes)
+	T_PushBytes(out, styBytes)
+	T_PushBytes(out, fullBytes)
+	out
+}
+
+/// Builds a synthetic 2-face `.ttc` (`ttcf` v1.0) sharing `cmap`/`glyf`/`head`/`hmtx`/`loca`/`maxp`
+/// with distinct `hhea` (ascender 800 vs 920) and `name` tables.
+fun T_BuildSyntheticTtc2() -> List[U8] {
+	let base = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(100, 0, 600, 700)])
+	// Extract shared tables from `base`
+	let sharedTags: List[String] = ["cmap", "glyf", "head", "hmtx", "loca", "maxp"]
+	let sharedBlobs: List[List[U8]] = []
+	for tag in sharedTags {
+		let rec = T_FindTableRecord(base, tag)
+		let off = T_ReadU32(base, rec + 8)
+		let len = T_ReadU32(base, rec + 12)
+		let blob: List[U8] = []
+		var k: I64 = 0
+		for k < len {
+			blob.Push(base[off + k])
+			k += 1
+		}
+		sharedBlobs.Push(blob)
+	}
+	let hheaRec = T_FindTableRecord(base, "hhea")
+	let hheaOff = T_ReadU32(base, hheaRec + 8)
+	let hheaLen = T_ReadU32(base, hheaRec + 12)
+	let hhea0: List[U8] = []
+	let hhea1: List[U8] = []
+	var k: I64 = 0
+	for k < hheaLen {
+		hhea0.Push(base[hheaOff + k])
+		hhea1.Push(base[hheaOff + k])
+		k += 1
+	}
+	// Set face 1 ascender to 920 (0x0398)
+	hhea1[4] = 0x03u8
+	hhea1[5] = 0x98u8
+
+	let name0 = T_BuildNameTableUtf16("MockFont Light", "Light")
+	let name1 = T_BuildNameTableUtf16("PingFang SC", "Regular")
+
+	// Layout:
+	// [0..20): ttcf header (12 + 2*4 = 20)
+	// [20..160): face 0 table directory (12 + 8*16 = 140)
+	// [160..300): face 1 table directory (12 + 8*16 = 140)
+	// [300..): table payloads (6 shared + hhea0 + name0 + hhea1 + name1)
+	let dir0Off: I64 = 20
+	let dir1Off: I64 = 160
+	var dataCursor: I64 = 300
+	let sharedOffs: List[I64] = []
+	for blob in sharedBlobs {
+		sharedOffs.Push(dataCursor)
+		dataCursor += (blob.Len() + 3) / 4 * 4
+	}
+	let hhea0Off = dataCursor
+	dataCursor += (hhea0.Len() + 3) / 4 * 4
+	let name0Off = dataCursor
+	dataCursor += (name0.Len() + 3) / 4 * 4
+	let hhea1Off = dataCursor
+	dataCursor += (hhea1.Len() + 3) / 4 * 4
+	let name1Off = dataCursor
+
+	let out: List[U8] = []
+	// ttcf header
+	T_PushTag(out, "ttcf")
+	T_PushU16(out, 1)
+	T_PushU16(out, 0)
+	T_PushU32(out, 2)
+	T_PushU32(out, dir0Off)
+	T_PushU32(out, dir1Off)
+
+	// Face 0 directory
+	T_PushU32(out, 0x00010000)
+	T_PushU16(out, 8)
+	T_PushU16(out, 0)
+	T_PushU16(out, 0)
+	T_PushU16(out, 0)
+	var si: I64 = 0
+	for si < sharedTags.Len() {
+		T_PushTag(out, sharedTags[si])
+		T_PushU32(out, 0)
+		T_PushU32(out, sharedOffs[si])
+		T_PushU32(out, sharedBlobs[si].Len())
+		si += 1
+	}
+	T_PushTag(out, "hhea")
+	T_PushU32(out, 0)
+	T_PushU32(out, hhea0Off)
+	T_PushU32(out, hhea0.Len())
+	T_PushTag(out, "name")
+	T_PushU32(out, 0)
+	T_PushU32(out, name0Off)
+	T_PushU32(out, name0.Len())
+
+	// Face 1 directory
+	T_PushU32(out, 0x00010000)
+	T_PushU16(out, 8)
+	T_PushU16(out, 0)
+	T_PushU16(out, 0)
+	T_PushU16(out, 0)
+	si = 0
+	for si < sharedTags.Len() {
+		T_PushTag(out, sharedTags[si])
+		T_PushU32(out, 0)
+		T_PushU32(out, sharedOffs[si])
+		T_PushU32(out, sharedBlobs[si].Len())
+		si += 1
+	}
+	T_PushTag(out, "hhea")
+	T_PushU32(out, 0)
+	T_PushU32(out, hhea1Off)
+	T_PushU32(out, hhea1.Len())
+	T_PushTag(out, "name")
+	T_PushU32(out, 0)
+	T_PushU32(out, name1Off)
+	T_PushU32(out, name1.Len())
+
+	// Payloads
+	for blob in sharedBlobs {
+		T_PushBytes(out, blob)
+		for out.Len() % 4 != 0 {
+			out.Push(0u8)
+		}
+	}
+	T_PushBytes(out, hhea0)
+	for out.Len() % 4 != 0 {
+		out.Push(0u8)
+	}
+	T_PushBytes(out, name0)
+	for out.Len() % 4 != 0 {
+		out.Push(0u8)
+	}
+	T_PushBytes(out, hhea1)
+	for out.Len() % 4 != 0 {
+		out.Push(0u8)
+	}
+	T_PushBytes(out, name1)
+	for out.Len() % 4 != 0 {
+		out.Push(0u8)
+	}
+	out
+}
+
+@Test
+fun TestAnalyticAa256LevelSmoothnessAndSymmetry(t: ^testing.Test) {
+	// 1. Subpixel vertical-edge exact area & symmetry: bar [130..870, 0..1000] at emPx=10
+	// -> pixel span [1.3..8.7, 0..10]: left col area = 0.7 -> 179, right col area = 0.7 -> 179
+	// (Note: 179 is NOT a 16-level step value!).
+	let barFontBytes = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(130, 0, 870, 1000)])
+	let barFont = match Font.FromBytes(barFontBytes.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromBytes barFont failed: " + e.ToString())
+			return
+		}
+	}
+	let barBm = match barFont.Rasterize(1u32, 10.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize bar failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(barBm.width, 8)
+	t.Equal(barBm.height, 10)
+	t.Equal(barBm.coverage[0], 179u8)
+	t.Equal(barBm.coverage[1], 255u8)
+	t.Equal(barBm.coverage[7], 179u8)
+	var r: I64 = 0
+	for r < barBm.height {
+		var c: I64 = 0
+		for c < barBm.width {
+			t.Equal(barBm.coverage[r * barBm.width + c], barBm.coverage[r * barBm.width + (barBm.width - 1 - c)])
+			c += 1
+		}
+		r += 1
+	}
+
+	// 2. Symmetric diamond: exact left-right and top-bottom symmetry + smooth 256-level edge values
+	let diamond = T_BuildSimpleGlyph([.(500, 50), .(950, 500), .(500, 950), .(50, 500)])
+	let diaBytes = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), diamond])
+	let diaFont = match Font.FromBytes(diaBytes.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromBytes diamond failed: " + e.ToString())
+			return
+		}
+	}
+	let diaBm = match diaFont.Rasterize(1u32, 20.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize diamond failed: " + e.ToString())
+			return
+		}
+	}
+	r = 0
+	for r < diaBm.height {
+		var c: I64 = 0
+		for c < diaBm.width {
+			let v = diaBm.coverage[r * diaBm.width + c]
+			t.Equal(v, diaBm.coverage[r * diaBm.width + (diaBm.width - 1 - c)])
+			t.Equal(v, diaBm.coverage[(diaBm.height - 1 - r) * diaBm.width + c])
+			c += 1
+		}
+		r += 1
+	}
+
+	// 3. Shallow slope ramp (0,0)->(1000,0)->(1000,100) at emPx=10:
+	// 10 pixels wide, 1 pixel tall; exact areas = 0.05, 0.15, ..., 0.95 -> 13, 38, 64, 89, 115, 140, 166, 191, 217, 242
+	let ramp = T_BuildSimpleGlyph([.(0, 0), .(1000, 0), .(1000, 100)])
+	let rampBytes = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), ramp])
+	let rampFont = match Font.FromBytes(rampBytes.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromBytes ramp failed: " + e.ToString())
+			return
+		}
+	}
+	let rampBm = match rampFont.Rasterize(1u32, 10.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize ramp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(rampBm.width, 10)
+	t.Equal(rampBm.height, 1)
+	t.Equal(rampBm.coverage[0], 13u8)
+	t.Equal(rampBm.coverage[1], 38u8)
+	t.Equal(rampBm.coverage[2], 64u8)
+	t.Equal(rampBm.coverage[3], 89u8)
+	t.Equal(rampBm.coverage[4], 115u8)
+	t.Equal(rampBm.coverage[5], 140u8)
+	t.Equal(rampBm.coverage[6], 166u8)
+	t.Equal(rampBm.coverage[7], 191u8)
+	t.Equal(rampBm.coverage[8], 217u8)
+	t.Equal(rampBm.coverage[9], 242u8)
+
+	// 4. Real NotoSans 'O' at 32px produces > 40 distinct coverage levels (old 4x4 capped at 17!)
+	let notoData = T_LoadTestFont(t)
+	let noto = match Font.FromBytes(notoData.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromBytes NotoSans failed: " + e.ToString())
+			return
+		}
+	}
+	let oBm = match noto.RasterizeCodepoint('O' as U32, 32.0) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("Rasterize O@32 failed: " + e.ToString())
+			return
+		}
+	}
+	let seen: List[Bool] = List[Bool].WithCapacity(256)
+	var si: I64 = 0
+	for si < 256 {
+		seen.Push(false)
+		si += 1
+	}
+	for b in oBm.coverage {
+		seen[b as I64] = true
+	}
+	var distinct: I64 = 0
+	for s in seen {
+		if s {
+			distinct += 1
+		}
+	}
+	t.Assert(distinct > 40, "256-level analytic AA must produce >40 distinct levels on O@32")
+}
+
+@Test
+fun TestTtcSyntheticCollectionParsing(t: ^testing.Test) {
+	let ttc = T_BuildSyntheticTtc2()
+	let ttf = T_BuildSyntheticFont([T_SimpleSquare(0, 0, 100, 100), T_SimpleSquare(10, 10, 50, 50)])
+
+	match Font.CollectionCount(ttf.AsSlice()) {
+		.Ok(n) => t.Equal(n, 1)
+		.Err(e) => t.Fail("CollectionCount(ttf) failed: " + e.ToString())
+	}
+	match Font.CollectionCount(ttc.AsSlice()) {
+		.Ok(n) => t.Equal(n, 2)
+		.Err(e) => t.Fail("CollectionCount(ttc) failed: " + e.ToString())
+	}
+
+	// FromBytes & Parse transparently load face 0
+	let f0 = match Font.FromBytes(ttc.AsSlice()) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromBytes(ttc) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(f0.FamilyName(), "MockFont Light")
+	t.Equal(f0.StyleName(), "Light")
+	t.Equal(f0.Ascent(), 800)
+
+	let f0Parse = match Font.Parse(ttc, FontOptions{}) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("Parse(ttc) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(f0Parse.FamilyName(), "MockFont Light")
+
+	// FromCollectionIndex(1) loads face 1
+	let f1 = match Font.FromCollectionIndex(ttc.AsSlice(), 1) {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromCollectionIndex(1) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(f1.FamilyName(), "PingFang SC")
+	t.Equal(f1.StyleName(), "Regular")
+	t.Equal(f1.Ascent(), 920)
+	match f1.RasterizeCodepoint('A' as U32, 20.0) {
+		.Ok(bm) => t.Assert(bm.width > 0 && bm.height > 0, "TTC face 1 rasterizes glyph cleanly")
+		.Err(e) => t.Fail("TTC face 1 rasterize failed: " + e.ToString())
+	}
+
+	// FromCollectionByName case-insensitive matching
+	let byPingFang = match Font.FromCollectionByName(ttc.AsSlice(), "pingfang sc") {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromCollectionByName('pingfang sc') failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(byPingFang.FamilyName(), "PingFang SC")
+	t.Equal(byPingFang.Ascent(), 920)
+
+	let byMock = match Font.FromCollectionByName(ttc.AsSlice(), "MOCKFONT") {
+		.Ok(f) => f
+		.Err(e) => {
+			t.Fail("FromCollectionByName('MOCKFONT') failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(byMock.FamilyName(), "MockFont Light")
+
+	// Bounds & error cases
+	match Font.FromCollectionIndex(ttc.AsSlice(), -1) {
+		.Ok(_) => t.Fail("negative index must fail")
+		.Err(e) => T_AssertKind(t, e.kind, .InvalidConfig, "negative ttc index")
+	}
+	match Font.FromCollectionIndex(ttc.AsSlice(), 2) {
+		.Ok(_) => t.Fail("out-of-range index must fail")
+		.Err(e) => T_AssertKind(t, e.kind, .InvalidConfig, "oob ttc index")
+	}
+	match Font.FromCollectionByName(ttc.AsSlice(), "") {
+		.Ok(_) => t.Fail("empty name filter must fail")
+		.Err(e) => T_AssertKind(t, e.kind, .InvalidConfig, "empty name filter")
+	}
+	match Font.FromCollectionByName(ttc.AsSlice(), "NonExistentFace") {
+		.Ok(_) => t.Fail("unknown name must fail")
+		.Err(e) => T_AssertKind(t, e.kind, .InvalidConfig, "unknown ttc name")
+	}
+	// Truncated ttcf header
+	let badTtc: List[U8] = [b't', b't', b'c', b'f', 0u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+	match Font.CollectionCount(badTtc.AsSlice()) {
+		.Ok(_) => t.Fail("truncated ttc offset table must fail")
+		.Err(e) => T_AssertKind(t, e.kind, .Truncated, "truncated ttc")
+	}
+}
+
+@Test
+fun TestTtcMacOsLiveSystemCollection(t: ^testing.Test) {
+	// Live macOS .ttc check (gracefully skipped on Linux/Windows CI containers via fs.Exists).
+	let helvPath = "/System/Library/Fonts/Helvetica.ttc"
+	if fs.Exists(helvPath) {
+		let bytes = T_LoadBytes(helvPath)
+		t.Assert(bytes.Len() > 10000, "Helvetica.ttc bytes loaded")
+		let cnt = match Font.CollectionCount(bytes.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => {
+				t.Fail("Helvetica.ttc CollectionCount failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(cnt >= 2, "Helvetica.ttc contains multiple faces")
+		let f0 = match Font.FromBytes(bytes.AsSlice()) {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("Helvetica.ttc FromBytes failed: " + e.ToString())
+				return
+			}
+		}
+		match f0.RasterizeCodepoint('A' as U32, 24.0) {
+			.Ok(bm) => t.Assert(bm.width > 0 && bm.height > 0, "Helvetica face 0 rasterizes 'A'")
+			.Err(e) => t.Fail("Helvetica rasterize failed: " + e.ToString())
+		}
+		let byName = match Font.FromCollectionByName(bytes.AsSlice(), "helvetica") {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("Helvetica.ttc FromCollectionByName failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(byName.UnitsPerEm() > 0, "Matched Helvetica face valid")
+	}
+
+	let pingFangPath = "/System/Library/Fonts/PingFang.ttc"
+	if fs.Exists(pingFangPath) {
+		let bytes = T_LoadBytes(pingFangPath)
+		let pf = match Font.FromCollectionByName(bytes.AsSlice(), "PingFang SC") {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("PingFang.ttc FromCollectionByName('PingFang SC') failed: " + e.ToString())
+				return
+			}
+		}
+		match pf.RasterizeCodepoint(0x4E2Du32, 24.0) {
+			.Ok(bm) => t.Assert(bm.width > 0 && bm.height > 0, "PingFang SC rasterizes CJK")
+			.Err(e) => t.Fail("PingFang SC rasterize failed: " + e.ToString())
+		}
+	}
+
+	let heitiPath = "/System/Library/Fonts/STHeiti Light.ttc"
+	if fs.Exists(heitiPath) {
+		let bytes = T_LoadBytes(heitiPath)
+		let cnt = match Font.CollectionCount(bytes.AsSlice()) {
+			.Ok(n) => n
+			.Err(e) => {
+				t.Fail("STHeiti CollectionCount failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(cnt >= 1, "STHeiti Light.ttc has faces")
+		let ht = match Font.FromCollectionByName(bytes.AsSlice(), "heiti") {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("STHeiti FromCollectionByName('heiti') failed: " + e.ToString())
+				return
+			}
+		}
+		match ht.RasterizeCodepoint(0x4E2Du32, 24.0) {
+			.Ok(bm) => t.Assert(bm.width > 0 && bm.height > 0, "STHeiti rasterizes CJK '中'")
+			.Err(e) => t.Fail("STHeiti CJK rasterize failed: " + e.ToString())
+		}
+	}
+}

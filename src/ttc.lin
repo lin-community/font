@@ -1,0 +1,161 @@
+//! TrueType Collection (`.ttc` / `'ttcf'`) header parsing and case-insensitive `name` matching.
+
+const MAGIC_TTCF: I64 = 0x74746366
+const MAX_TTC_FONTS: I64 = 65536
+
+/// Returns the number of faces in a `.ttf` (1) or `.ttc` TrueType Collection (`ttcf`).
+fun ParseCollectionCount(data: Slice[U8]) -> I64 ! FontError {
+	let dataLen = data.Len()
+	if dataLen < 12 {
+		return .Err(FontError.New(.Truncated, "font: data shorter than sfnt header"))
+	}
+	let magic = ReadU32At(data, 0)
+	if magic == MAGIC_TTF || magic == MAGIC_TRUE {
+		return .Ok(1)
+	}
+	if magic != MAGIC_TTCF {
+		return .Err(FontError.New(.BadMagic, "font: unsupported sfnt magic"))
+	}
+	let major = ReadU16At(data, 4)
+	if major != 1 && major != 2 {
+		return .Err(FontError.New(.UnsupportedTable, "font: unsupported ttc version"))
+	}
+	let numFonts = ReadU32At(data, 8)
+	if numFonts < 1 {
+		return .Err(FontError.New(.UnsupportedTable, "font: ttc numFonts must be >= 1"))
+	}
+	if numFonts > MAX_TTC_FONTS || 12 + numFonts * 4 > dataLen {
+		return .Err(FontError.New(.Truncated, "font: ttc offset table truncated"))
+	}
+	.Ok(numFonts)
+}
+
+/// Resolves the sfnt table-directory byte offset for face `index` in a `.ttf` or `.ttc`.
+fun ParseCollectionFaceOffset(data: Slice[U8], index: I64) -> I64 ! FontError {
+	let count = try ParseCollectionCount(data)
+	if index < 0 || index >= count {
+		return .Err(FontError.New(.InvalidConfig, "font: collection index out of range"))
+	}
+	let magic = ReadU32At(data, 0)
+	if magic != MAGIC_TTCF {
+		return .Ok(0)
+	}
+	let off = ReadU32At(data, 12 + index * 4)
+	if off < 12 || off + 12 > data.Len() {
+		return .Err(FontError.New(.Truncated, "font: ttc face offset out of bounds"))
+	}
+	.Ok(off)
+}
+
+fun DecodeMacRoman(data: Slice[U8], start: I64, byteLen: I64) -> String {
+	var sb = StringBuilder.WithCapacity(byteLen)
+	var i: I64 = 0
+	for i < byteLen {
+		let b = data[start + i]
+		if b < 0x80u8 {
+			sb.AppendByte(b)
+		} else {
+			AppendUtf8Codepoint(var sb, b as I64)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+@Inline
+fun AsciiLowerByte(b: U8) -> U8 {
+	if b >= b'A' && b <= b'Z' {
+		(b as I64 + 32) as U8
+	} else {
+		b
+	}
+}
+
+/// ASCII case-insensitive substring check (UTF-8 multi-byte sequences match byte-for-byte).
+fun ContainsIgnoreCase(haystack: String, needle: String) -> Bool {
+	let hLen = haystack.Len()
+	let nLen = needle.Len()
+	if nLen == 0 {
+		return true
+	}
+	if nLen > hLen {
+		return false
+	}
+	let limit = hLen - nLen
+	var i: I64 = 0
+	for i <= limit {
+		var j: I64 = 0
+		var ok = true
+		for j < nLen {
+			if AsciiLowerByte(haystack.ByteAt(i + j)) != AsciiLowerByte(needle.ByteAt(j)) {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Checks whether any `name` table record (IDs 1, 2, 4, 6, 16, 17, or `family + " " + style`)
+/// contains `needle` (case-insensitive). Returns `(matched, isRegularStyle)`.
+fun NameTableMatchesSubstr(data: Slice[U8], rec: TableRecord, needle: String) -> struct(Bool, Bool) {
+	if !HasRecord(rec) || rec.length < 6 || rec.offset < 0 || rec.offset + rec.length > data.Len() {
+		return .(false, false)
+	}
+	let tableStart = rec.offset
+	let tableEnd = rec.offset + rec.length
+	let count = NameReadU16(data, tableStart + 2, tableStart, tableEnd)
+	let stringOffset = NameReadU16(data, tableStart + 4, tableStart, tableEnd)
+	if count < 0 || stringOffset < 0 {
+		return .(false, false)
+	}
+	var matched = false
+	var isRegular = false
+	var i: I64 = 0
+	for i < count {
+		let ro = tableStart + 6 + i * 12
+		if ro + 12 > tableEnd {
+			break
+		}
+		let platform = ReadU16At(data, ro)
+		let encoding = ReadU16At(data, ro + 2)
+		let nameId = ReadU16At(data, ro + 6)
+		let strLen = ReadU16At(data, ro + 8)
+		let strOff = ReadU16At(data, ro + 10)
+		let wantId = nameId == 1 || nameId == 2 || nameId == 4 || nameId == 6 || nameId == 16 || nameId == 17
+		let isUtf16 = (platform == 3 || platform == 0) && strLen > 0 && strLen % 2 == 0
+		let isMac = platform == 1 && encoding == 0 && strLen > 0
+		if wantId && (isUtf16 || isMac) {
+			let strStart = tableStart + stringOffset + strOff
+			if strStart >= tableStart && strStart <= tableEnd &&
+					strLen <= tableEnd - strStart && strLen <= data.Len() - strStart {
+				let s = if isMac {
+					DecodeMacRoman(data, strStart, strLen)
+				} else {
+					DecodeUtf16Be(data, strStart, strLen)
+				}
+				if !matched && ContainsIgnoreCase(s, needle) {
+					matched = true
+				}
+				if (nameId == 2 || nameId == 17) && ContainsIgnoreCase(s, "regular") {
+					isRegular = true
+				}
+			}
+		}
+		i += 1
+	}
+	if !matched {
+		let pair = ParseNameTable(data, rec)
+		if pair.0.Len() > 0 && pair.1.Len() > 0 {
+			if ContainsIgnoreCase(pair.0 + " " + pair.1, needle) {
+				matched = true
+			}
+		}
+	}
+	.(matched, isRegular)
+}
