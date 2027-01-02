@@ -1,0 +1,434 @@
+//! Deterministic system and CJK font fallback chain resolver with script coverage ranges.
+//! 100% pure Lin (`0 unsafe`, `0 FFI`, zero filesystem/OS probing required at resolve time).
+
+/// Broad Unicode script classification used to route fallback font lookup deterministically.
+pub enum ScriptHint {
+	Common
+	Latin
+	Greek
+	Cyrillic
+	Hebrew
+	Arabic
+	Devanagari
+	CjkUnified
+	Hiragana
+	Katakana
+	Hangul
+	Emoji
+	Symbol
+}
+
+def ScriptHint: Eq, ToString {
+	pub fun Eq(self, other: ScriptHint) -> Bool {
+		match self {
+			.Common => match other {
+				.Common => true
+				_ => false
+			}
+			.Latin => match other {
+				.Latin => true
+				_ => false
+			}
+			.Greek => match other {
+				.Greek => true
+				_ => false
+			}
+			.Cyrillic => match other {
+				.Cyrillic => true
+				_ => false
+			}
+			.Hebrew => match other {
+				.Hebrew => true
+				_ => false
+			}
+			.Arabic => match other {
+				.Arabic => true
+				_ => false
+			}
+			.Devanagari => match other {
+				.Devanagari => true
+				_ => false
+			}
+			.CjkUnified => match other {
+				.CjkUnified => true
+				_ => false
+			}
+			.Hiragana => match other {
+				.Hiragana => true
+				_ => false
+			}
+			.Katakana => match other {
+				.Katakana => true
+				_ => false
+			}
+			.Hangul => match other {
+				.Hangul => true
+				_ => false
+			}
+			.Emoji => match other {
+				.Emoji => true
+				_ => false
+			}
+			.Symbol => match other {
+				.Symbol => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Common => "Common"
+			.Latin => "Latin"
+			.Greek => "Greek"
+			.Cyrillic => "Cyrillic"
+			.Hebrew => "Hebrew"
+			.Arabic => "Arabic"
+			.Devanagari => "Devanagari"
+			.CjkUnified => "CjkUnified"
+			.Hiragana => "Hiragana"
+			.Katakana => "Katakana"
+			.Hangul => "Hangul"
+			.Emoji => "Emoji"
+			.Symbol => "Symbol"
+		}
+	}
+}
+
+/// Inclusive Unicode scalar range `[start, end]`.
+pub struct UnicodeRange {
+	pub start: U32
+	pub end: U32
+}
+
+def UnicodeRange {
+	pub fun New(start: U32, end: U32) -> UnicodeRange {
+		if start <= end {
+			UnicodeRange{ start: start; end: end }
+		} else {
+			UnicodeRange{ start: end; end: start }
+		}
+	}
+
+	@NoGC
+	@Inline
+	pub fun Contains(self, codepoint: U32) -> Bool {
+		codepoint >= self.start && codepoint <= self.end
+	}
+}
+
+/// Classifies a Unicode scalar into a `ScriptHint` for deterministic fallback routing.
+@NoGC
+pub fun ClassifyScript(cp: U32) -> ScriptHint {
+	if (cp >= 0x0041u32 && cp <= 0x005Au32) || (cp >= 0x0061u32 && cp <= 0x007Au32) ||
+			(cp >= 0x00C0u32 && cp <= 0x024Fu32) || (cp >= 0x1E00u32 && cp <= 0x1EFFu32) {
+		return .Latin
+	}
+	if (cp >= 0x0370u32 && cp <= 0x03FFu32) || (cp >= 0x1F00u32 && cp <= 0x1FFFu32) {
+		return .Greek
+	}
+	if (cp >= 0x0400u32 && cp <= 0x052Fu32) || (cp >= 0x2DE0u32 && cp <= 0x2DFFu32) {
+		return .Cyrillic
+	}
+	if cp >= 0x0590u32 && cp <= 0x05FFu32 {
+		return .Hebrew
+	}
+	if (cp >= 0x0600u32 && cp <= 0x06FFu32) || (cp >= 0x0750u32 && cp <= 0x077Fu32) ||
+			(cp >= 0x08A0u32 && cp <= 0x08FFu32) || (cp >= 0xFB50u32 && cp <= 0xFDFFu32) ||
+			(cp >= 0xFE70u32 && cp <= 0xFEFFu32) {
+		return .Arabic
+	}
+	if cp >= 0x0900u32 && cp <= 0x097Fu32 {
+		return .Devanagari
+	}
+	if cp >= 0x3040u32 && cp <= 0x309Fu32 {
+		return .Hiragana
+	}
+	if (cp >= 0x30A0u32 && cp <= 0x30FFu32) || (cp >= 0x31F0u32 && cp <= 0x31FFu32) {
+		return .Katakana
+	}
+	if (cp >= 0x1100u32 && cp <= 0x11FFu32) || (cp >= 0x3130u32 && cp <= 0x318Fu32) ||
+			(cp >= 0xAC00u32 && cp <= 0xD7AFu32) {
+		return .Hangul
+	}
+	if (cp >= 0x2E80u32 && cp <= 0x303Fu32) || (cp >= 0x3400u32 && cp <= 0x4DBFu32) ||
+			(cp >= 0x4E00u32 && cp <= 0x9FFFu32) || (cp >= 0xF900u32 && cp <= 0xFAFFu32) ||
+			(cp >= 0xFF00u32 && cp <= 0xFFEFu32) || (cp >= 0x20000u32 && cp <= 0x2FA1Fu32) {
+		return .CjkUnified
+	}
+	if (cp >= 0x1F300u32 && cp <= 0x1FAFFu32) || (cp >= 0x2600u32 && cp <= 0x27BFu32) {
+		return .Emoji
+	}
+	if cp >= 0x2000u32 && cp <= 0x2BFFu32 {
+		return .Symbol
+	}
+	.Common
+}
+
+/// Canonical Unicode ranges covering CJK Unified Ideographs, punctuation, and fullwidth forms.
+pub fun CjkCoverageRanges() -> List[UnicodeRange] {
+	[
+		UnicodeRange.New(0x2E80u32, 0x303Fu32),
+		UnicodeRange.New(0x3400u32, 0x4DBFu32),
+		UnicodeRange.New(0x4E00u32, 0x9FFFu32),
+		UnicodeRange.New(0xF900u32, 0xFAFFu32),
+		UnicodeRange.New(0xFF00u32, 0xFFEFu32),
+		UnicodeRange.New(0x20000u32, 0x2FA1Fu32),
+	]
+}
+
+/// Canonical Unicode ranges covering Basic Latin through Latin Extended-B.
+pub fun LatinCoverageRanges() -> List[UnicodeRange] {
+	[
+		UnicodeRange.New(0x0020u32, 0x007Eu32),
+		UnicodeRange.New(0x00A0u32, 0x024Fu32),
+		UnicodeRange.New(0x1E00u32, 0x1EFFu32),
+	]
+}
+
+/// Returns a deterministic platform-specific system & CJK font family preference order.
+/// Pure lookup table (zero filesystem I/O).
+pub fun DefaultSystemCjkOrder(platform: String) -> List[String] {
+	if platform == "macos" || platform == "darwin" || platform == "ios" {
+		return [
+			"SF Pro", "PingFang SC", "Hiragino Sans GB", "STHeiti", "Arial Unicode MS",
+			"Apple Color Emoji",
+		]
+	}
+	if platform == "windows" {
+		return ["Segoe UI", "Microsoft YaHei", "SimSun", "Yu Gothic UI", "Malgun Gothic", "Segoe UI Emoji"]
+	}
+	if platform == "ohos" || platform == "harmonyos" {
+		return ["HarmonyOS Sans", "HarmonyOS Sans SC", "Noto Sans CJK SC", "Noto Color Emoji"]
+	}
+	if platform == "android" {
+		return ["Roboto", "Noto Sans CJK SC", "Noto Sans Arabic", "Noto Color Emoji"]
+	}
+	["Noto Sans", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "DejaVu Sans", "Noto Color Emoji"]
+}
+
+struct FallbackEntry {
+	name: String
+	data: List[U8]
+	maxBitmapPx: I64
+	unitsPerEm: I64
+	ascender: I64
+	descender: I64
+	lineGap: I64
+	familyName: String
+	styleName: String
+	numGlyphs: I64
+	numberOfHMetrics: I64
+	hmtxOffset: I64
+	locaOffset: I64
+	locaLength: I64
+	glyfOffset: I64
+	glyfLength: I64
+	locFormat: I64
+	cmap: CmapTables
+	preferredScripts: List[ScriptHint]
+	ranges: List[UnicodeRange]
+}
+
+fun MakeFallbackEntry(
+	name: String,
+	f: Font,
+	preferredScripts: List[ScriptHint],
+	ranges: List[UnicodeRange],
+) -> FallbackEntry {
+	FallbackEntry{
+		name: name
+		data: f.data
+		maxBitmapPx: f.maxBitmapPx
+		unitsPerEm: f.unitsPerEm
+		ascender: f.ascender
+		descender: f.descender
+		lineGap: f.lineGap
+		familyName: f.familyName
+		styleName: f.styleName
+		numGlyphs: f.numGlyphs
+		numberOfHMetrics: f.numberOfHMetrics
+		hmtxOffset: f.hmtxOffset
+		locaOffset: f.glyf.locaOffset
+		locaLength: f.glyf.locaLength
+		glyfOffset: f.glyf.glyfOffset
+		glyfLength: f.glyf.glyfLength
+		locFormat: f.glyf.locFormat
+		cmap: f.cmap
+		preferredScripts: preferredScripts
+		ranges: ranges
+	}
+}
+
+fun EntryToFont(e: FallbackEntry) -> Font {
+	Font{
+		data: e.data
+		maxBitmapPx: e.maxBitmapPx
+		unitsPerEm: e.unitsPerEm
+		ascender: e.ascender
+		descender: e.descender
+		lineGap: e.lineGap
+		familyName: e.familyName
+		styleName: e.styleName
+		numGlyphs: e.numGlyphs
+		numberOfHMetrics: e.numberOfHMetrics
+		hmtxOffset: e.hmtxOffset
+		glyf: GlyfSource{
+			data: e.data.AsSlice()
+			locaOffset: e.locaOffset
+			locaLength: e.locaLength
+			glyfOffset: e.glyfOffset
+			glyfLength: e.glyfLength
+			locFormat: e.locFormat
+			numGlyphs: e.numGlyphs
+		}
+		cmap: e.cmap
+	}
+}
+
+/// Result of resolving a Unicode code point through a `FallbackChain`.
+pub struct ResolvedGlyph {
+	/// Index of the winning font inside `FallbackChain` (`-1` if the chain is empty).
+	pub fontIndex: I64
+	/// Registered label of the winning font (`""` if the chain is empty).
+	pub fontName: String
+	/// Resolved glyph id (`0` when `isNotDef == true`).
+	pub glyphId: U32
+	/// Classified script of the input code point.
+	pub script: ScriptHint
+	/// True when resolved by a fallback font (`fontIndex > 0`).
+	pub isFallback: Bool
+	/// True when no font in the chain mapped the code point (`glyphId == 0`).
+	pub isNotDef: Bool
+}
+
+/// Deterministic ordered font fallback chain supporting script-affinity and explicit Unicode ranges.
+pub struct FallbackChain {
+	entries: List[FallbackEntry]
+}
+
+fun EntryMatchesAffinity(entry: FallbackEntry, cp: U32, script: ScriptHint) -> Bool {
+	for r in entry.ranges {
+		if r.Contains(cp) {
+			return true
+		}
+	}
+	for s in entry.preferredScripts {
+		if s == script {
+			return true
+		}
+	}
+	false
+}
+
+def FallbackChain {
+	/// Creates an empty fallback chain.
+	pub fun New() -> FallbackChain {
+		FallbackChain{ entries: [] }
+	}
+
+	/// Appends a font with no script/range preference (queried in registration order).
+	pub fun AddFont(var self, name: String, f: Font) {
+		self.entries.Push(MakeFallbackEntry(name, f, [], []))
+	}
+
+	/// Appends a font prioritized for the given Unicode scripts.
+	pub fun AddFontForScripts(var self, name: String, f: Font, scripts: List[ScriptHint]) {
+		self.entries.Push(MakeFallbackEntry(name, f, scripts, []))
+	}
+
+	/// Appends a font prioritized for both `scripts` and explicit `ranges`.
+	pub fun AddFontWithRanges(var self, name: String, f: Font, scripts: List[ScriptHint], ranges: List[UnicodeRange]) {
+		self.entries.Push(MakeFallbackEntry(name, f, scripts, ranges))
+	}
+
+	/// Number of fonts registered in the chain.
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Returns the font at `index`, or `.None` if out of bounds.
+	pub fun FontAt(self, index: I64) -> Option[Font] {
+		if index < 0 || index >= self.entries.Len() {
+			return .None
+		}
+		.Some(EntryToFont(self.entries[index]))
+	}
+
+	/// Resolves `codepoint` deterministically:
+	/// 1. Pass 1 checks fonts whose `ranges` or `preferredScripts` match `(codepoint, script)`
+	///    and whose `cmap` maps `codepoint` to a non-zero glyph id.
+	/// 2. Pass 2 falls back to all remaining registered fonts in insertion order.
+	/// 3. If unmapped everywhere, returns `.notdef` (`glyphId = 0`, `isNotDef = true`).
+	pub fun Resolve(self, codepoint: U32) -> ResolvedGlyph {
+		let script = ClassifyScript(codepoint)
+		let n = self.entries.Len()
+		if n == 0 {
+			return ResolvedGlyph{
+				fontIndex: -1
+				fontName: ""
+				glyphId: 0u32
+				script: script
+				isFallback: false
+				isNotDef: true
+			}
+		}
+
+		// Pass 1: script/range affinity match with non-zero cmap coverage.
+		var i: I64 = 0
+		for i < n {
+			let entry = self.entries[i]
+			if EntryMatchesAffinity(entry, codepoint, script) {
+				let gid = LookupGlyphId(entry.data.AsSlice(), entry.cmap, codepoint)
+				if gid != 0u32 {
+					return ResolvedGlyph{
+						fontIndex: i
+						fontName: entry.name
+						glyphId: gid
+						script: script
+						isFallback: i > 0
+						isNotDef: false
+					}
+				}
+			}
+			i += 1
+		}
+
+		// Pass 2: registration-order scan across all fonts.
+		i = 0
+		for i < n {
+			let entry = self.entries[i]
+			let gid = LookupGlyphId(entry.data.AsSlice(), entry.cmap, codepoint)
+			if gid != 0u32 {
+				return ResolvedGlyph{
+					fontIndex: i
+					fontName: entry.name
+					glyphId: gid
+					script: script
+					isFallback: i > 0
+					isNotDef: false
+				}
+			}
+			i += 1
+		}
+
+		// Unmapped everywhere: return primary font's .notdef (glyph 0).
+		ResolvedGlyph{
+			fontIndex: 0
+			fontName: self.entries[0].name
+			glyphId: 0u32
+			script: script
+			isFallback: false
+			isNotDef: true
+		}
+	}
+
+	/// Resolves a slice of code points into caller-provided `out` (reusing capacity).
+	pub fun ResolveInto(self, codepoints: Slice[U32], var out: List[ResolvedGlyph]) {
+		out.Clear()
+		out.Reserve(codepoints.Len())
+		for cp in codepoints {
+			out.Push(self.Resolve(cp))
+		}
+	}
+}

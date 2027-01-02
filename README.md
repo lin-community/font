@@ -13,6 +13,8 @@ Pure-Lin TrueType (`glyf`/`loca`) font parser, glyph outline extractor, and anti
 - **Core metrics**: `head.unitsPerEm`, `hhea` ascender/descender/lineGap, `hmtx` advanceWidth/leftSideBearing (including the trailing-LSB array), `maxp.numGlyphs`, and `name` nameID 1/2 decoded from UTF-16BE to UTF-8 (family/style names).
 - **Deterministic anti-aliased rasterizer**: adaptive quadratic-curve flattening to 0.25 px tolerance, scanline nonzero-winding fill with half-open y edges, 4x4 subpixel coverage, `maxGlyphBitmapPx` bound check.
 - **Strict validation**: sfnt magic (`0x00010000` or `'true'`), required table directory bounds, table-length checks, `cmap` segment/group range checks, `loca` monotonic/in-bounds checks, composite cycle/depth limits.
+- **3-channel MSDF generator (`0.2.0`, `src/msdf.lin`)**: Chlumsky-style signed edge coloring (`MAGENTA`/`CYAN`/`YELLOW`) with sharp-corner pseudo-distance refinement, exact nonzero-winding interior sign, `MsdfOptions` / `MsdfBitmap` / `MsdfMedianU8`, and reusable `MsdfWorkspace` (`Font.GenerateMsdfInto`, `0 B / 0 allocs` in steady state).
+- **Deterministic system/CJK fallback chain (`0.2.0`, `src/fallback.lin`)**: `ScriptHint`, `ClassifyScript`, `UnicodeRange` (`CjkCoverageRanges`, `LatinCoverageRanges`), `DefaultSystemCjkOrder`, and `FallbackChain` (`Resolve` / `ResolveInto` at `0 B / 0 allocs`) with script/range affinity routing before insertion-order fallback.
 - **Test data licensing**: `testdata/NotoSans-Regular.ttf` is unmodified Noto Sans Regular under the SIL Open Font License 1.1 (`testdata/OFL.txt`), plus a truncated `testdata/malformed.ttf` sample; see [Test data](#test-data--测试数据).
 
 ## Installation / 安装
@@ -25,7 +27,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = ">=0.1.11"
+"lin-community/font" = ">=0.2.0"
 ```
 
 Then fetch:
@@ -162,6 +164,16 @@ lin bench --opt speed --samples 5 --time 200ms .
 | `BenchRasterizeAsciiRun24` | 1.7 ms -> **1.2 ms** | **1.42x** | 142.6 KB -> **0 B** | 1,507 -> **0** |
 | `BenchRasterizeGlyphIntoComplex64` | 380.2 µs -> **270.3 µs** | **1.41x** | 13.8 KB -> **0 B** | 98 -> **0** |
 
+### `0.2.0` MSDF & Fallback Chain Baselines (`Lin 0.22.0`, `aarch64-macos`)
+
+Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+
+| Benchmark | Median | Mean | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchMsdfGlyphIntoA24` | **343.3 us** | 342.9 us | **0 B** | **0** |
+| `BenchMsdfGlyphIntoG32` | **1.3 ms** | 1.3 ms | **0 B** | **0** |
+| `BenchFallbackResolveMixed64` | **19.3 us** | 19.4 us | **0 B** | **0** |
+
 Note: `0.1.8` removes all 3 `unsafe` blocks from `src/raster.lin` while achieving true **`0 B / 0 allocs`** across all four `RasterizeGlyphInto` benchmarks (including composite glyphs like `é` and 95-glyph ASCII runs).
 
 ## Development / 开发与测试
@@ -186,7 +198,7 @@ Per spec 14 GF-D3 and `font` 0.1.0 scope:
 - **No shaping/layout**: no GSUB/GPOS, kerning, ligatures, complex script shaping, Arabic/Indic joins, or BiDi. Text layout belongs to the separate `text` package.
 - **No color or bitmap fonts**: no `CBDT`/`CBLC`/`COLR`/`CPAL`/`sbix`/`SVG ` tables.
 - **No variable fonts**: no `fvar`/`gvar`/`avar`/`HVAR`/`MVAR` support (default instance outlines only via static `glyf` data).
-- **No SDF/MSDF rendering** (planned for 0.2) and no font subsetting/compilation.
+- **MSDF scope (`0.2.0`)**: 3-channel MSDF operates on flattened TrueType contours (not analytic quadratic Bezier roots); no font subsetting/compilation.
 - **No network loading**: callers supply the complete font byte buffer; `Font.Parse` does not fetch files.
 - **Checksums ignored**: `head.checkSumAdjustment` and sfnt table checksums are not verified.
 - **Limited `cmap` support**: only platform 3 encoding 1/0 format 4 and platform 3 encoding 10 format 12; formats 0/2/6/8/10/13/14 and other platform records are ignored. Platform 3 format 6-only fallback fonts are unsupported.

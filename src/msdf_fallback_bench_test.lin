@@ -1,0 +1,65 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+struct MsdfBenchState {
+	ws: MsdfWorkspace
+	rgb: List[U8]
+}
+
+@Bench
+fun BenchMsdfGlyphIntoA24(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	let gid = f.GlyphId('A' as U32)
+	let opts = MsdfOptions.Default()
+	let st = box MsdfBenchState{ ws: MsdfWorkspace.WithCapacity(128); rgb: [] }
+	_ = f.GenerateMsdfInto(gid, 24.0, opts, var st.ws, var st.rgb)
+	b.SetBytes(st.rgb.Len())
+	b.Iter { =>
+		match f.GenerateMsdfInto(gid, 24.0, opts, var st.ws, var st.rgb) {
+			.Ok(bm) => b.Keep(st.rgb.Len() + bm.advancePx)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchMsdfGlyphIntoG32(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	let gid = f.GlyphId('g' as U32)
+	let opts = MsdfOptions.Default()
+	let st = box MsdfBenchState{ ws: MsdfWorkspace.WithCapacity(256); rgb: [] }
+	_ = f.GenerateMsdfInto(gid, 32.0, opts, var st.ws, var st.rgb)
+	b.SetBytes(st.rgb.Len())
+	b.Iter { =>
+		match f.GenerateMsdfInto(gid, 32.0, opts, var st.ws, var st.rgb) {
+			.Ok(bm) => b.Keep(st.rgb.Len() + bm.advancePx)
+			.Err(_) => b.Keep(0)
+		}
+	}
+}
+
+@Bench
+fun BenchFallbackResolveMixed64(b: ^testing.Bench) {
+	let f = BenchParseFont()
+	var chain = FallbackChain.New()
+	chain.AddFontWithRanges("cjk", f, [.CjkUnified], CjkCoverageRanges())
+	chain.AddFontWithRanges("latin", f, [.Latin], LatinCoverageRanges())
+	let cps: List[U32] = List[U32].WithCapacity(64)
+	var i: I64 = 0
+	for i < 16 {
+		cps.Push('A' as U32 + i as U32)
+		cps.Push('a' as U32 + i as U32)
+		cps.Push(0x00E9u32)
+		cps.Push(0x4E2Du32 + i as U32)
+		i += 1
+	}
+	let sl = cps.AsSlice()
+	let outBox = box List[ResolvedGlyph].WithCapacity(64)
+	chain.ResolveInto(sl, var *outBox)
+	b.SetBytes(64)
+	b.Iter { =>
+		chain.ResolveInto(sl, var *outBox)
+		b.Keep((*outBox).Len())
+	}
+}

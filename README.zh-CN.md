@@ -11,6 +11,8 @@
 - **核心度量与命名表**：解析 `head.unitsPerEm`、`hhea`、`hmtx`、`maxp` 及可选 `name`（UTF-16BE → UTF-8）。
 - **确定性抗锯齿光栅化**：二次贝塞尔曲线自适应细分（0.25 px 容差）、半开 y 区间非零环绕填充、4×4 子像素采样与 `maxGlyphBitmapPx` 尺寸上限。
 - **真·零稳态分配复用工作区（`0.1.8`）**：提供调用方持有的 `RasterWorkspace`（`New`/`WithCapacity`/`Clear`）与 `Font.RasterizeGlyphInto(glyphId, emPx, var ws, var out)`，将简单/复合字形解析、曲线扁平化、边表、交点、行缓冲与输出覆盖率全部复用，稳态实测 **`0 B / 0 allocs`**。
+- **3 通道 MSDF 距离场生成（`0.2.0`，`src/msdf.lin`）**：基于轮廓锐角边着色（`MAGENTA`/`CYAN`/`YELLOW`）与伪距离精修、精确非零环绕符号判定，以及可复用 `MsdfWorkspace`（`Font.GenerateMsdfInto`，稳态实测 **`0 B / 0 allocs`**）。
+- **确定性系统/CJK 回退链（`0.2.0`，`src/fallback.lin`）**：提供 `ScriptHint`、`ClassifyScript`、`UnicodeRange`（`CjkCoverageRanges`/`LatinCoverageRanges`）、`DefaultSystemCjkOrder` 与 `FallbackChain`（`Resolve`/`ResolveInto` 稳态 **`0 B / 0 allocs`**），按脚本/区间亲和优先路由并确定性回退。
 - **零 `unsafe` 安全边界校验**：严格验证 sfnt magic、表目录越界、`cmap` 段/组范围、`loca` 单调性与复合字形循环；`src/` 全目录零 `unsafe`、零 FFI。
 
 ## 安装
@@ -74,6 +76,16 @@ pub fun Main() -> I64 {
 | `BenchRasterizeGlyphIntoG48` | 55.1 µs -> **39.0 µs** | **1.41x** | 2.4 KB → **0 B** | 17 → **0** |
 | `BenchRasterizeAsciiRun24` | 1.7 ms -> **1.2 ms** | **1.42x** | 142.6 KB → **0 B** | 1,507 → **0** |
 | `BenchRasterizeGlyphIntoComplex64` | 380.2 µs -> **270.3 µs** | **1.41x** | 13.8 KB → **0 B** | 98 → **0** |
+
+### `0.2.0` MSDF 与回退链基线（`Lin 0.22.0`，`aarch64-macos`）
+
+实测命令：`lin bench --opt speed --time 100ms --samples 3 .`：
+
+| 基准项 | 中位数 | 均值 | B/op | allocs/op |
+| :--- | ---: | ---: | ---: | ---: |
+| `BenchMsdfGlyphIntoA24` | **343.3 us** | 342.9 us | **0 B** | **0** |
+| `BenchMsdfGlyphIntoG32` | **1.3 ms** | 1.3 ms | **0 B** | **0** |
+| `BenchFallbackResolveMixed64` | **19.3 us** | 19.4 us | **0 B** | **0** |
 
 说明：`0.1.8` 移除 `src/raster.lin` 中全部 3 处 `unsafe` 块实现 `0 unsafe`，并通过工作区扁平字形解析与自顶向下区间 span-fill 光栅化，在全部 4 项 `RasterizeGlyphInto` 基准（含复合字形 `é` 与 95 字形 ASCII 连续渲染）上实现 **`0 B / 0 allocs`**。
 

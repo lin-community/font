@@ -1,0 +1,584 @@
+//! Pure-Lin 3-channel Multi-Channel Signed Distance Field (MSDF) glyph generator.
+//!
+//! Computes signed edge-colored RGB distance fields over flattened glyph contours using
+//! Chlumsky's 3-channel corner-preserving coloring (`MAGENTA`, `CYAN`, `YELLOW`) with
+//! pseudo-distance refinement, exact nonzero-winding interior sign, and reusable
+//! `MsdfWorkspace` scratch buffers for zero-steady-state-allocation generation (`0 unsafe`, `0 FFI`).
+
+import core.math
+
+const MSDF_CH_R: U8 = 1u8
+const MSDF_CH_G: U8 = 2u8
+const MSDF_CH_B: U8 = 4u8
+const MSDF_YELLOW: U8 = 3u8
+const MSDF_MAGENTA: U8 = 5u8
+const MSDF_CYAN: U8 = 6u8
+const MSDF_WHITE: U8 = 7u8
+
+const MSDF_MIN_PX_RANGE: F64 = 0.5
+const MSDF_MAX_PX_RANGE: F64 = 64.0
+const MSDF_MAX_PADDING_PX: I64 = 64
+const MSDF_EPS_SQ: F64 = 1e-12
+
+/// Configuration for 3-channel MSDF glyph generation.
+pub struct MsdfOptions {
+	/// Total symmetric distance range in pixels mapped to `[0, 255]` (`128` sits on the contour edge).
+	pub pxRange: F64 = 4.0
+	/// Extra pixel padding added around all 4 sides of the scaled glyph bounding box (`0..=64`).
+	pub paddingPx: I64 = 2
+	/// Corner angle threshold in radians (`0.0..=3.14159`) above which adjacent edges receive
+	/// distinct channel color masks so `median(R, G, B)` preserves sharp corners.
+	pub angleThresholdRad: F64 = 3.0
+}
+
+def MsdfOptions {
+	pub fun Default() -> MsdfOptions {
+		MsdfOptions{ pxRange: 4.0; paddingPx: 2; angleThresholdRad: 3.0 }
+	}
+
+	pub fun Validate(self) -> Unit ! FontError {
+		if self.pxRange != self.pxRange || self.pxRange < MSDF_MIN_PX_RANGE || self.pxRange > MSDF_MAX_PX_RANGE {
+			return .Err(FontError.New(.InvalidConfig, "font.msdf: pxRange must be finite in 0.5..=64.0"))
+		}
+		if self.paddingPx < 0 || self.paddingPx > MSDF_MAX_PADDING_PX {
+			return .Err(FontError.New(.InvalidConfig, "font.msdf: paddingPx must be in 0..=64"))
+		}
+		if self.angleThresholdRad != self.angleThresholdRad || self.angleThresholdRad < 0.0 ||
+				self.angleThresholdRad > 3.1416 {
+			return .Err(FontError.New(.InvalidConfig, "font.msdf: angleThresholdRad must be in 0.0..=pi"))
+		}
+		.Ok(.())
+	}
+}
+
+/// 3-channel RGB Multi-Channel Signed Distance Field bitmap.
+///
+/// `pixels` holds row-major top-to-bottom RGB bytes (`width * height * 3`), where each channel
+/// encodes `clamp(round((signedDist / pxRange + 0.5) * 255), 0, 255)`. `GenerateMsdfInto` writes
+/// directly into the caller's `outRgb` buffer and leaves `pixels` empty to avoid copying.
+pub struct MsdfBitmap {
+	pub width: I64
+	pub height: I64
+	pub left: I64
+	pub top: I64
+	pub advancePx: I64
+	pub pxRange: F64
+	pub pixels: List[U8]
+}
+
+struct MsdfEdge {
+	x0: F64
+	y0: F64
+	x1: F64
+	y1: F64
+	dx: F64
+	dy: F64
+	lenSq: F64
+	invLen: F64
+	colorMask: U8
+}
+
+/// Reusable caller-owned workspace for steady-state zero-allocation MSDF generation.
+/// Create one instance per worker; do not share across concurrent tasks.
+pub struct MsdfWorkspace {
+	rasterWs: RasterWorkspace
+	edges: List[MsdfEdge]
+	cornerIdx: List[I64]
+}
+
+def MsdfWorkspace {
+	pub fun New() -> MsdfWorkspace {
+		MsdfWorkspace{ rasterWs: RasterWorkspace.New(); edges: []; cornerIdx: [] }
+	}
+
+	pub fun WithCapacity(maxEdges: I64) -> MsdfWorkspace {
+		let cap = if maxEdges > 16 { maxEdges } else { 16 }
+		MsdfWorkspace{
+			rasterWs: RasterWorkspace.WithCapacity(cap, 64)
+			edges: List[MsdfEdge].WithCapacity(cap)
+			cornerIdx: List[I64].WithCapacity(32)
+		}
+	}
+
+	pub fun Clear(var self) {
+		self.rasterWs.Clear()
+		self.edges.Clear()
+		self.cornerIdx.Clear()
+	}
+}
+
+/// Returns the median of three `U8` RGB MSDF channel samples.
+@NoGC
+@Inline
+pub fun MsdfMedianU8(r: U8, g: U8, b: U8) -> U8 {
+	let mn = if r < g { r } else { g }
+	let mx = if r > g { r } else { g }
+	if b < mn {
+		return mn
+	}
+	if b > mx {
+		return mx
+	}
+	b
+}
+
+/// Returns the median of three `F64` signed distance channel values.
+@NoGC
+@Inline
+pub fun MsdfMedianF64(r: F64, g: F64, b: F64) -> F64 {
+	let mn = if r < g { r } else { g }
+	let mx = if r > g { r } else { g }
+	if b < mn {
+		return mn
+	}
+	if b > mx {
+		return mx
+	}
+	b
+}
+
+@NoGC
+@Inline
+fun SwitchMsdfColor(cur: U8) -> U8 {
+	if cur == MSDF_MAGENTA {
+		return MSDF_CYAN
+	}
+	if cur == MSDF_CYAN {
+		return MSDF_YELLOW
+	}
+	MSDF_MAGENTA
+}
+
+@NoGC
+@Inline
+fun QuantizeSignedDist(sd: F64, invRange: F64) -> U8 {
+	let norm = sd * invRange + 0.5
+	if norm <= 0.0 {
+		return 0u8
+	}
+	if norm >= 1.0 {
+		return 255u8
+	}
+	let q = (norm * 255.0 + 0.5) as I64
+	if q < 0 {
+		return 0u8
+	}
+	if q > 255 {
+		return 255u8
+	}
+	q as U8
+}
+
+/// Builds colored `MsdfEdge` segments from flat closed polylines into `ws.edges`.
+fun BuildColoredEdgesInto(
+	flatPts: List[struct(F64, F64)],
+	contourLens: List[I64],
+	angleThresholdRad: F64,
+	var ws: MsdfWorkspace,
+) {
+	ws.edges.Clear()
+	let sinThreshold = math.Sin(angleThresholdRad)
+	let cosThreshold = math.Cos(angleThresholdRad)
+	var offset: I64 = 0
+	var seedColor = MSDF_MAGENTA
+
+	for clen in contourLens {
+		if clen < 2 {
+			offset += clen
+			continue
+		}
+		let edgeStart = ws.edges.Len()
+		var i: I64 = 0
+		for i < clen {
+			let p0 = flatPts[offset + i]
+			let p1 = flatPts[offset + (if i + 1 < clen { i + 1 } else { 0 })]
+			let dx = p1.0 - p0.0
+			let dy = p1.1 - p0.1
+			let lenSq = dx * dx + dy * dy
+			if lenSq > MSDF_EPS_SQ {
+				let invLen = 1.0 / math.Sqrt(lenSq)
+				ws.edges.Push(MsdfEdge{
+					x0: p0.0
+					y0: p0.1
+					x1: p1.0
+					y1: p1.1
+					dx: dx
+					dy: dy
+					lenSq: lenSq
+					invLen: invLen
+					colorMask: MSDF_WHITE
+				})
+			}
+			i += 1
+		}
+		let edgeCount = ws.edges.Len() - edgeStart
+		if edgeCount == 0 {
+			offset += clen
+			continue
+		}
+
+		// Detect sharp corners between consecutive directed contour edges.
+		ws.cornerIdx.Clear()
+		var k: I64 = 0
+		for k < edgeCount {
+			let prev = ws.edges[edgeStart + (if k == 0 { edgeCount - 1 } else { k - 1 })]
+			let curr = ws.edges[edgeStart + k]
+			let aX = prev.dx * prev.invLen
+			let aY = prev.dy * prev.invLen
+			let bX = curr.dx * curr.invLen
+			let bY = curr.dy * curr.invLen
+			let dot = aX * bX + aY * bY
+			let crossAbs = math.Abs(aX * bY - aY * bX)
+			if dot <= cosThreshold || crossAbs > sinThreshold {
+				ws.cornerIdx.Push(k)
+			}
+			k += 1
+		}
+
+		let nCorners = ws.cornerIdx.Len()
+		if nCorners == 0 {
+			// Smooth closed loop without sharp corners: white (all 3 channels).
+			k = 0
+			for k < edgeCount {
+				ws.edges[edgeStart + k].colorMask = MSDF_WHITE
+				k += 1
+			}
+		} else if nCorners == 1 {
+			// Teardrop contour: split into 3 color bands around the single corner.
+			let c0 = ws.cornerIdx[0]
+			let band1 = edgeCount / 3
+			let band2 = edgeCount * 2 / 3
+			k = 0
+			for k < edgeCount {
+				let rel = (k - c0 + edgeCount) % edgeCount
+				let col = if rel < band1 {
+					MSDF_MAGENTA
+				} else if rel < band2 {
+					MSDF_WHITE
+				} else {
+					MSDF_CYAN
+				}
+				ws.edges[edgeStart + k].colorMask = col
+				k += 1
+			}
+		} else {
+			// Multi-corner contour: cycle secondary colors (MAGENTA, CYAN, YELLOW) per corner run.
+			var curColor = seedColor
+			seedColor = SwitchMsdfColor(seedColor)
+			let firstCorner = ws.cornerIdx[0]
+			var segIdx: I64 = 0
+			k = 0
+			for k < edgeCount {
+				let edgeIdx = (firstCorner + k) % edgeCount
+				if segIdx + 1 < nCorners && edgeIdx == ws.cornerIdx[segIdx + 1] {
+					segIdx += 1
+					curColor = SwitchMsdfColor(curColor)
+					// Ensure last segment does not collide with the first segment's color at firstCorner.
+					if segIdx == nCorners - 1 && curColor == ws.edges[edgeStart + firstCorner].colorMask {
+						curColor = SwitchMsdfColor(curColor)
+					}
+				}
+				ws.edges[edgeStart + edgeIdx].colorMask = curColor
+				k += 1
+			}
+		}
+		offset += clen
+	}
+}
+
+/// Evaluates 3-channel MSDF pixels into `outRgb` from pre-colored `ws.edges`.
+fun RenderMsdfFieldInto(
+	edges: Slice[MsdfEdge],
+	left: I64,
+	top: I64,
+	width: I64,
+	height: I64,
+	pxRange: F64,
+	var outRgb: List[U8],
+) {
+	outRgb.Clear()
+	let totalBytes = width * height * 3
+	outRgb.Reserve(totalBytes)
+	let invRange = 1.0 / pxRange
+	let nEdges = edges.Len()
+	let infDistSq = 1e30
+
+	var row: I64 = 0
+	for row < height {
+		let py = (top - row) as F64 - 0.5
+		var col: I64 = 0
+		for col < width {
+			let px = (left + col) as F64 + 0.5
+
+			var rDistSq = infDistSq
+			var rOrtho: F64 = -1.0
+			var rIdx: I64 = -1
+
+			var gDistSq = infDistSq
+			var gOrtho: F64 = -1.0
+			var gIdx: I64 = -1
+
+			var bDistSq = infDistSq
+			var bOrtho: F64 = -1.0
+			var bIdx: I64 = -1
+
+			var winding: I64 = 0
+			var ei: I64 = 0
+			for ei < nEdges {
+				let e = edges[ei]
+				// Exact half-open horizontal ray nonzero-winding test for unambiguous interior sign.
+				let y0 = e.y0
+				let y1 = e.y1
+				if (y0 <= py && y1 > py) || (y1 <= py && y0 > py) {
+					let xCross = e.x0 + (py - y0) / e.dy * e.dx
+					if xCross > px {
+						if y1 > y0 {
+							winding += 1
+						} else {
+							winding -= 1
+						}
+					}
+				}
+
+				let vx = px - e.x0
+				let vy = py - e.y0
+				let proj = (vx * e.dx + vy * e.dy) / e.lenSq
+				let t = if proj < 0.0 {
+					0.0
+				} else if proj > 1.0 {
+					1.0
+				} else {
+					proj
+				}
+				let cx = e.x0 + t * e.dx
+				let cy = e.y0 + t * e.dy
+				let rx = px - cx
+				let ry = py - cy
+				let dSq = rx * rx + ry * ry
+				let ortho = if dSq > MSDF_EPS_SQ {
+					math.Abs(e.dx * ry - e.dy * rx) * e.invLen / math.Sqrt(dSq)
+				} else {
+					1.0
+				}
+
+				let mask = e.colorMask
+				if (mask & MSDF_CH_R) != 0u8 {
+					if dSq < rDistSq - 1e-11 || (math.Abs(dSq - rDistSq) <= 1e-11 && ortho > rOrtho) {
+						rDistSq = dSq
+						rOrtho = ortho
+						rIdx = ei
+					}
+				}
+				if (mask & MSDF_CH_G) != 0u8 {
+					if dSq < gDistSq - 1e-11 || (math.Abs(dSq - gDistSq) <= 1e-11 && ortho > gOrtho) {
+						gDistSq = dSq
+						gOrtho = ortho
+						gIdx = ei
+					}
+				}
+				if (mask & MSDF_CH_B) != 0u8 {
+					if dSq < bDistSq - 1e-11 || (math.Abs(dSq - bDistSq) <= 1e-11 && ortho > bOrtho) {
+						bDistSq = dSq
+						bOrtho = ortho
+						bIdx = ei
+					}
+				}
+				ei += 1
+			}
+
+			let sign = if winding != 0 { 1.0 } else { -1.0 }
+			let sdR = ComputeChannelSignedDist(edges, rIdx, rDistSq, px, py, sign)
+			let sdG = ComputeChannelSignedDist(edges, gIdx, gDistSq, px, py, sign)
+			let sdB = ComputeChannelSignedDist(edges, bIdx, bDistSq, px, py, sign)
+
+			outRgb.Push(QuantizeSignedDist(sdR, invRange))
+			outRgb.Push(QuantizeSignedDist(sdG, invRange))
+			outRgb.Push(QuantizeSignedDist(sdB, invRange))
+			col += 1
+		}
+		row += 1
+	}
+}
+
+@NoGC
+@Inline
+fun ComputeChannelSignedDist(
+	edges: Slice[MsdfEdge],
+	edgeIdx: I64,
+	distSq: F64,
+	px: F64,
+	py: F64,
+	windingSign: F64,
+) -> F64 {
+	if edgeIdx < 0 {
+		return -1e6
+	}
+	let e = edges[edgeIdx]
+	let vx = px - e.x0
+	let vy = py - e.y0
+	let proj = (vx * e.dx + vy * e.dy) / e.lenSq
+	let trueDist = math.Sqrt(distSq)
+	if proj >= 0.0 && proj <= 1.0 {
+		return windingSign * trueDist
+	}
+	// Endpoint extension pseudo-distance preserves sharp convex/concave corners.
+	let perpDist = math.Abs(e.dx * vy - e.dy * vx) * e.invLen
+	let chosen = if perpDist < trueDist {
+		perpDist
+	} else {
+		trueDist
+	}
+	windingSign * chosen
+}
+
+fun EmptyMsdfBitmap(advancePx: I64, pxRange: F64) -> MsdfBitmap {
+	MsdfBitmap{
+		width: 0
+		height: 0
+		left: 0
+		top: 0
+		advancePx: advancePx
+		pxRange: pxRange
+		pixels: []
+	}
+}
+
+fun MakeMsdfMeta(width: I64, height: I64, left: I64, top: I64, advancePx: I64, pxRange: F64) -> MsdfBitmap {
+	MsdfBitmap{
+		width: width
+		height: height
+		left: left
+		top: top
+		advancePx: advancePx
+		pxRange: pxRange
+		pixels: []
+	}
+}
+
+/// Generates a 3-channel MSDF directly from a `GlyphOutline` into caller-provided `outRgb`,
+/// reusing `ws` scratch buffers.
+pub fun GenerateMsdfFromOutlineInto(
+	outline: GlyphOutline,
+	scale: F64,
+	advancePx: I64,
+	opts: MsdfOptions,
+	maxBitmapPx: I64,
+	var ws: MsdfWorkspace,
+	var outRgb: List[U8],
+) -> MsdfBitmap ! FontError {
+	outRgb.Clear()
+	try opts.Validate()
+	if scale != scale || scale <= 0.0 {
+		return .Err(FontError.New(.InvalidConfig, "font.msdf: scale must be positive finite"))
+	}
+	if maxBitmapPx < 1 || maxBitmapPx > MAX_GLYPH_BITMAP_PX {
+		return .Err(FontError.New(.InvalidConfig, "font.msdf: maxBitmapPx must be in 1..=4096"))
+	}
+	if outline.contours.Len() == 0 {
+		return .Ok(EmptyMsdfBitmap(advancePx, opts.pxRange))
+	}
+	let left = FloorToI64(outline.xMin as F64 * scale) - opts.paddingPx
+	let right = CeilToI64(outline.xMax as F64 * scale) + opts.paddingPx
+	let top = CeilToI64(outline.yMax as F64 * scale) + opts.paddingPx
+	let bottom = FloorToI64(outline.yMin as F64 * scale) - opts.paddingPx
+	let width = right - left
+	let height = top - bottom
+	if width <= 0 || height <= 0 {
+		return .Ok(EmptyMsdfBitmap(advancePx, opts.pxRange))
+	}
+	if width > maxBitmapPx || height > maxBitmapPx {
+		return .Err(FontError.New(.TooLarge, "font.msdf: MSDF bitmap exceeds maxBitmapPx"))
+	}
+
+	ws.rasterWs.flatPts.Clear()
+	ws.rasterWs.contourLens.Clear()
+	for contour in outline.contours {
+		if contour.Len() >= 2 {
+			for pt in contour {
+				ws.rasterWs.flatPts.Push(.(pt.0 * scale, pt.1 * scale))
+			}
+			ws.rasterWs.contourLens.Push(contour.Len())
+		}
+	}
+	BuildColoredEdgesInto(ws.rasterWs.flatPts, ws.rasterWs.contourLens, opts.angleThresholdRad, var ws)
+	RenderMsdfFieldInto(ws.edges.AsSlice(), left, top, width, height, opts.pxRange, var outRgb)
+	.Ok(MakeMsdfMeta(width, height, left, top, advancePx, opts.pxRange))
+}
+
+def Font {
+	/// Generates a 3-channel RGB MSDF bitmap for `glyphId` at `emPx` into caller-provided `outRgb`,
+	/// reusing `ws` scratch buffers (`0` steady-state allocations after warm-up).
+	pub fun GenerateMsdfInto(
+		self,
+		glyphId: U32,
+		emPx: F64,
+		opts: MsdfOptions,
+		var ws: MsdfWorkspace,
+		var outRgb: List[U8],
+	) -> MsdfBitmap ! FontError {
+		outRgb.Clear()
+		try opts.Validate()
+		if emPx != emPx || emPx <= 0.0 {
+			return .Err(FontError.New(.InvalidConfig, "font.msdf: emPx must be a positive finite number"))
+		}
+		if emPx > MAX_EM_PX {
+			return .Err(FontError.New(.TooLarge, "font.msdf: emPx exceeds safe limit"))
+		}
+		let gid = glyphId as I64
+		if gid < 0 || gid >= self.numGlyphs {
+			return .Err(FontError.New(.GlyphNotFound, "font.msdf: glyph id out of range"))
+		}
+		let bbox = try ParseRawGlyphFlatInto(self.glyf, gid, var ws.rasterWs)
+		let metrics = try ReadHmtxMetrics(self.glyf.data, self.hmtxOffset, self.numberOfHMetrics, gid)
+		let scale = emPx / self.unitsPerEm as F64
+		let advancePx = RoundToI64(metrics.advanceWidth as F64 * scale)
+		if ws.rasterWs.glyfContourLens.Len() == 0 {
+			return .Ok(EmptyMsdfBitmap(advancePx, opts.pxRange))
+		}
+		let left = FloorToI64(bbox.xMin as F64 * scale) - opts.paddingPx
+		let right = CeilToI64(bbox.xMax as F64 * scale) + opts.paddingPx
+		let top = CeilToI64(bbox.yMax as F64 * scale) + opts.paddingPx
+		let bottom = FloorToI64(bbox.yMin as F64 * scale) - opts.paddingPx
+		let width = right - left
+		let height = top - bottom
+		if width <= 0 || height <= 0 {
+			return .Ok(EmptyMsdfBitmap(advancePx, opts.pxRange))
+		}
+		if width > self.maxBitmapPx || height > self.maxBitmapPx {
+			return .Err(FontError.New(.TooLarge, "font.msdf: MSDF bitmap exceeds maxGlyphBitmapPx"))
+		}
+		FlattenFlatContoursInto(
+			ws.rasterWs.glyfPts,
+			ws.rasterWs.glyfContourLens,
+			scale,
+			RASTER_FLATTEN_TOLERANCE,
+			ws.rasterWs.flatPts,
+			ws.rasterWs.contourLens,
+		)
+		BuildColoredEdgesInto(ws.rasterWs.flatPts, ws.rasterWs.contourLens, opts.angleThresholdRad, var ws)
+		RenderMsdfFieldInto(ws.edges.AsSlice(), left, top, width, height, opts.pxRange, var outRgb)
+		.Ok(MakeMsdfMeta(width, height, left, top, advancePx, opts.pxRange))
+	}
+
+	/// Generates an owned 3-channel RGB `MsdfBitmap` for `glyphId` at `emPx`.
+	pub fun GenerateMsdf(self, glyphId: U32, emPx: F64, opts: MsdfOptions) -> MsdfBitmap ! FontError {
+		var ws = MsdfWorkspace.New()
+		var rgb: List[U8] = []
+		let bm = try self.GenerateMsdfInto(glyphId, emPx, opts, var ws, var rgb)
+		.Ok(MsdfBitmap{
+			width: bm.width
+			height: bm.height
+			left: bm.left
+			top: bm.top
+			advancePx: bm.advancePx
+			pxRange: bm.pxRange
+			pixels: rgb
+		})
+	}
+
+	/// Resolves `codepoint` through `GlyphId` and generates an owned 3-channel `MsdfBitmap`.
+	pub fun GenerateMsdfCodepoint(self, codepoint: U32, emPx: F64, opts: MsdfOptions) -> MsdfBitmap ! FontError {
+		let gid = LookupGlyphId(self.glyf.data, self.cmap, codepoint)
+		self.GenerateMsdf(gid, emPx, opts)
+	}
+}
