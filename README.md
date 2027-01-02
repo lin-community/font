@@ -25,7 +25,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = ">=0.1.8"
+"lin-community/font" = ">=0.1.11"
 ```
 
 Then fetch:
