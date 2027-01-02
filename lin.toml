@@ -1,6 +1,6 @@
 [package]
 name = "font"
-version = "0.2.0"
+version = "0.2.1"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin TrueType (glyf/loca) font parser, glyph outline extractor, anti-aliased software rasterizer, 3-channel MSDF generator, and deterministic system/CJK fallback chain."

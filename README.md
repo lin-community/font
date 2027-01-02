@@ -27,7 +27,7 @@ or add it to `lin.toml`:
 
 ```toml
 [dependencies]
-"lin-community/font" = ">=0.2.0"
+"lin-community/font" = ">=0.2.1"
 ```
 
 Then fetch:
@@ -164,15 +164,21 @@ lin bench --opt speed --samples 5 --time 200ms .
 | `BenchRasterizeAsciiRun24` | 1.7 ms -> **1.2 ms** | **1.42x** | 142.6 KB -> **0 B** | 1,507 -> **0** |
 | `BenchRasterizeGlyphIntoComplex64` | 380.2 µs -> **270.3 µs** | **1.41x** | 13.8 KB -> **0 B** | 98 -> **0** |
 
-### `0.2.0` MSDF & Fallback Chain Baselines (`Lin 0.22.0`, `aarch64-macos`)
+### `0.2.1` S-Tier Baselines (`Lin 0.22.0`, `aarch64-macos`)
 
-Measured with `lin bench --opt speed --time 100ms --samples 3 .`:
+Measured with `lin bench --opt speed --time 120ms --samples 5 .` (`0 unsafe`, pure Lin):
 
 | Benchmark | Median | Mean | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchMsdfGlyphIntoA24` | **343.3 us** | 342.9 us | **0 B** | **0** |
-| `BenchMsdfGlyphIntoG32` | **1.3 ms** | 1.3 ms | **0 B** | **0** |
-| `BenchFallbackResolveMixed64` | **19.3 us** | 19.4 us | **0 B** | **0** |
+| `BenchFontParse` | **36.3 us** | 37.7 us | **0 B** | **0** |
+| `BenchCmapLookupMixed` | **8.8 us** | 8.8 us | **0 B** | **0** |
+| `BenchGlyphMetrics` | **2.0 us** | 2.0 us | **0 B** | **0** |
+| `BenchRasterizeGlyphIntoA32` | **17.4 us** | 33.5 us | **0 B** | **0** |
+| `BenchRasterizeGlyphIntoG48` | **48.2 us** | 58.3 us | **0 B** | **0** |
+| `BenchRasterizeAsciiRun24` | **1.2 ms** | 1.3 ms | **0 B** | **0** |
+| `BenchMsdfGlyphIntoA24` | **439.4 us** | 478.9 us | **0 B** | **0** |
+| `BenchMsdfGlyphIntoG32` | **1.8 ms** | 1.9 ms | **0 B** | **0** |
+| `BenchFallbackResolveMixed64` | **23.7 us** | 25.4 us | **0 B** | **0** |
 
 Note: `0.1.8` removes all 3 `unsafe` blocks from `src/raster.lin` while achieving true **`0 B / 0 allocs`** across all four `RasterizeGlyphInto` benchmarks (including composite glyphs like `é` and 95-glyph ASCII runs).
 

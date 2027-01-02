@@ -77,15 +77,21 @@ pub fun Main() -> I64 {
 | `BenchRasterizeAsciiRun24` | 1.7 ms -> **1.2 ms** | **1.42x** | 142.6 KB → **0 B** | 1,507 → **0** |
 | `BenchRasterizeGlyphIntoComplex64` | 380.2 µs -> **270.3 µs** | **1.41x** | 13.8 KB → **0 B** | 98 → **0** |
 
-### `0.2.0` MSDF 与回退链基线（`Lin 0.22.0`，`aarch64-macos`）
+### `0.2.1` S 级基线（`Lin 0.22.0`，`aarch64-macos`）
 
-实测命令：`lin bench --opt speed --time 100ms --samples 3 .`：
+实测命令：`lin bench --opt speed --time 120ms --samples 5 .`（`0 unsafe`，纯 Lin）：
 
 | 基准项 | 中位数 | 均值 | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: |
-| `BenchMsdfGlyphIntoA24` | **343.3 us** | 342.9 us | **0 B** | **0** |
-| `BenchMsdfGlyphIntoG32` | **1.3 ms** | 1.3 ms | **0 B** | **0** |
-| `BenchFallbackResolveMixed64` | **19.3 us** | 19.4 us | **0 B** | **0** |
+| `BenchFontParse` | **36.3 us** | 37.7 us | **0 B** | **0** |
+| `BenchCmapLookupMixed` | **8.8 us** | 8.8 us | **0 B** | **0** |
+| `BenchGlyphMetrics` | **2.0 us** | 2.0 us | **0 B** | **0** |
+| `BenchRasterizeGlyphIntoA32` | **17.4 us** | 33.5 us | **0 B** | **0** |
+| `BenchRasterizeGlyphIntoG48` | **48.2 us** | 58.3 us | **0 B** | **0** |
+| `BenchRasterizeAsciiRun24` | **1.2 ms** | 1.3 ms | **0 B** | **0** |
+| `BenchMsdfGlyphIntoA24` | **439.4 us** | 478.9 us | **0 B** | **0** |
+| `BenchMsdfGlyphIntoG32` | **1.8 ms** | 1.9 ms | **0 B** | **0** |
+| `BenchFallbackResolveMixed64` | **23.7 us** | 25.4 us | **0 B** | **0** |
 
 说明：`0.1.8` 移除 `src/raster.lin` 中全部 3 处 `unsafe` 块实现 `0 unsafe`，并通过工作区扁平字形解析与自顶向下区间 span-fill 光栅化，在全部 4 项 `RasterizeGlyphInto` 基准（含复合字形 `é` 与 95 字形 ASCII 连续渲染）上实现 **`0 B / 0 allocs`**。
 

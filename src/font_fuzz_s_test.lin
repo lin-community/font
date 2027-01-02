@@ -1,0 +1,146 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.testing
+
+@Test
+fun TestFontMalformedAndBitFlipFuzzZeroPanics(t: ^testing.Test) {
+	let data = match fs.ReadBytes("testdata/NotoSans-Regular.ttf") {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("failed to read testdata/NotoSans-Regular.ttf: " + e.ToString())
+			return
+		}
+	}
+
+	// Prefix truncation across header, table directory, cmap, loca, glyf offsets — zero panics.
+	let cuts: List[I64] = [0, 1, 4, 11, 12, 24, 64, 128, 256, 512, 1024, 4096, 16384]
+	var ci: I64 = 0
+	for ci < cuts.Len() {
+		let cut = cuts[ci]
+		let trunc: List[U8] = List[U8].WithCapacity(cut)
+		var j: I64 = 0
+		for j < cut && j < data.Len() {
+			trunc.Push(data[j])
+			j += 1
+		}
+		match Font.Parse(trunc, FontOptions{}) {
+			.Ok(_) => t.Fail("truncated font of length " + cut.ToString() + " unexpectedly parsed")
+			.Err(_) => {}
+		}
+		ci += 1
+	}
+
+	// Deterministic bit-flip fuzz inside first 4 KiB (table directory & core tables).
+	var rng: U64 = 0xD1B54A32D192ED03u64
+	var trial: I64 = 0
+	for trial < 48 {
+		rng = rng ^ (rng << 13u64)
+		rng = rng ^ (rng >> 7u64)
+		rng = rng ^ (rng << 17u64)
+		let copyLen = if data.Len() > 8192 { 8192 } else { data.Len() }
+		let mutBuf: List[U8] = List[U8].WithCapacity(copyLen)
+		var k: I64 = 0
+		for k < copyLen {
+			mutBuf.Push(data[k])
+			k += 1
+		}
+		let pos = (rng % copyLen as U64) as I64
+		mutBuf[pos] = mutBuf[pos] ^ 0xFFu8
+		_ = Font.Parse(mutBuf, FontOptions{})
+		trial += 1
+	}
+
+	// Malformed TTC header (magic "ttcf" with absurd numFonts = 0x7FFFFFFF) rejected without OOM.
+	let badTtc: List[U8] = [
+		0x74u8, 0x74u8, 0x63u8, 0x66u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x7Fu8, 0xFFu8, 0xFFu8,
+		0xFFu8, 0x00u8, 0x00u8, 0x00u8, 0x10u8,
+	]
+	match Font.Parse(badTtc, FontOptions{}) {
+		.Ok(_) => t.Fail("expected error for malformed TTC header")
+		.Err(_) => {}
+	}
+
+	// Extreme / non-finite emPx and maxGlyphBitmapPx config bounds rejected fail-closed.
+	let f = match Font.Parse(data, FontOptions{}) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("valid NotoSans parse failed: " + e.ToString())
+			return
+		}
+	}
+	let nan = 0.0 / 0.0
+	match f.RasterizeCodepoint('A' as U32, nan) {
+		.Ok(_) => t.Fail("expected error on NaN emPx")
+		.Err(_) => {}
+	}
+	match f.RasterizeCodepoint('A' as U32, -16.0) {
+		.Ok(_) => t.Fail("expected error on negative emPx")
+		.Err(_) => {}
+	}
+	match f.RasterizeCodepoint('A' as U32, 100000.0) {
+		.Ok(_) => t.Fail("expected TooLarge on giant emPx")
+		.Err(_) => {}
+	}
+	match Font.Parse(data, FontOptions{ maxGlyphBitmapPx: 99999 }) {
+		.Ok(_) => t.Fail("expected InvalidConfig for maxGlyphBitmapPx > 4096")
+		.Err(_) => {}
+	}
+}
+
+@Test
+fun TestConcurrentFontRasterAndMsdfRace(t: ^testing.Test) {
+	let data = match fs.ReadBytes("testdata/NotoSans-Regular.ttf") {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let f = match Font.Parse(data, FontOptions{}) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+
+	let tasks: List[Task[I64]] = []
+	var wid: I64 = 0
+	for wid < 4 {
+		let lane = wid
+		let task = spawn {
+			var ws = RasterWorkspace.New()
+			var cov: List[U8] = []
+			var mws = MsdfWorkspace.New()
+			var msdfOut: List[U8] = []
+			var ok: I64 = 0
+			var k: I64 = 0
+			for k < 20 {
+				let cp = (65 + (lane * 5 + k) % 26) as U32
+				let gid = f.GlyphId(cp)
+				match f.RasterizeGlyphInto(gid, 24.0, var ws, var cov) {
+					.Ok(bm) => if bm.width > 0 && cov.Len() == bm.width * bm.height {
+						ok += 1
+					}
+					.Err(_) => {}
+				}
+				match f.GenerateMsdfInto(gid, 24.0, MsdfOptions.Default(), var mws, var msdfOut) {
+					.Ok(mb) => if mb.width > 0 && msdfOut.Len() == mb.width * mb.height * 3 {
+						ok += 1
+					}
+					.Err(_) => {}
+				}
+				k += 1
+			}
+			ok
+		}
+		tasks.Push(task)
+		wid += 1
+	}
+	var i: I64 = 0
+	for i < tasks.Len() {
+		t.Equal(tasks[i].Join(), 40, "concurrent font raster + MSDF worker passed")
+		i += 1
+	}
+}
